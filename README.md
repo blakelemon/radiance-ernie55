@@ -16,14 +16,29 @@ AVX-512/AVX2 kernels (`libavx`) serve every model here: the small ones (Embeddin
 Qwen3-ASR, the 0.8B-3B models) at interactive speed on a desktop CPU, the 27B and larger far more
 slowly than a card.
 
+This tree also carries a community plugin for **Baidu ERNIE 5.5 Flash on AMD GPUs**: local,
+multi-GPU inference on eight Radeon AI PRO R9700 cards (RDNA4) with a 1M-token context, measured
+prefill and decode speeds, and the settings used. See
+[ERNIE 5.5 Flash on AMD GPUs](#ernie-55-flash-on-amd-gpus-plugin).
+
 To support the development of radiance: [Patreon](https://patreon.com/StillDeadCode).
 
-## This fork: ERNIE 5.5 Flash
+## ERNIE 5.5 Flash on AMD GPUs (plugin)
 
-This branch (`ernie55-port`) is upstream radiance v2.3.0 plus an unofficial community port of
-ERNIE 5.5 Flash (`arch/ernie55`), with its block-diffusion drafter (DSpark), a 1,048,576-token
-context, an fp8 latent KV cache and an indexer row split across the tensor-parallel ranks
-(`RADIANCE_ERNIE55_IDX_ROW_SPLIT=1`). The port on v2.2.0 is the commit `e11bdb5b` and its ancestors. Everything else in this README is upstream's and unchanged.
+`arch/ernie55` is an architecture plugin for radiance that runs Baidu's ERNIE 5.5 Flash, a
+mixture-of-experts language model, locally on AMD Radeon GPUs through HIP (ROCm). It is an unofficial
+community plugin, not a fork of the engine: it is built and loaded like every other plugin here
+([`docs/PLUGIN.md`](docs/PLUGIN.md)), and the aim is to offer it to upstream radiance when it is
+finished. This branch (`ernie55-port`) is radiance v2.3.0 plus the plugin and the RDNA4 device
+kernels it adds to `libr4d`. The rest of this README is upstream's and unchanged.
+
+What the plugin covers: multi-GPU inference with tensor parallelism across eight Radeon AI PRO R9700
+cards (RDNA4, `gfx1201`), the model's block-diffusion drafter (DSpark) for speculative decoding, a
+1,048,576-token context, an fp8 latent KV cache, prefix caching for long multi-turn and tool-calling
+agent sessions, and an indexer row split across the tensor-parallel ranks
+(`RADIANCE_ERNIE55_IDX_ROW_SPLIT=1`). It is served through radiance's OpenAI-compatible and
+Anthropic-compatible HTTP APIs like any other model. The port on v2.2.0 is the commit `e11bdb5b` and
+its ancestors.
 Status, layout, conversion, serving configuration and known gaps: [`docs/ERNIE55.md`](docs/ERNIE55.md).
 Model weights are not included.
 
