@@ -9,6 +9,7 @@
 
 #include "r4d_args.h"
 #include "r4d_common.h"
+#include "r4d_chain.h"
 
 // Internal linkage, as each unit's own definitions had: the same code generation in every kernel
 // that takes the sort.
@@ -176,10 +177,14 @@ __device__ __forceinline__ void scatter_small_place(
 }
 
 /* moe_scatter's small form: the slot list from `ids`, then the sort. A template only so a unit that
- * includes this header and does not launch it compiles no kernel. */
+ * includes this header and does not launch it compiles no kernel.
+ *
+ * The body is shared by the plain and chained entries below and holds nothing chain-related: the
+ * chained entry brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h).
+ * scatter_small_kernel and r4dchain_scatter_small below are the plain and chained forms. */
 constexpr uint32_t kScatWaves = 8;          /* 256 threads */
 template <bool INV>
-__global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
+__device__ __forceinline__ void scatter_small_body(
     const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint32_t T, uint32_t n_expert, int32_t base, Protect prot,
     int32_t* __restrict__ inv) {
@@ -192,6 +197,23 @@ __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     }
     lds_barrier();
     scatter_small_place<kScatWaves, INV>(sorted, off, cnt, T, n_expert, sl, inv);
+}
+
+template <bool INV>
+__global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
+    const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+    int32_t* __restrict__ cnt, uint32_t T, uint32_t n_expert, int32_t base, Protect prot,
+    int32_t* __restrict__ inv) {
+    scatter_small_body<INV>(ids, sorted, off, cnt, T, n_expert, base, prot, inv);
+}
+template <bool INV>
+__global__ __launch_bounds__(kScatWaves * kSortWave) void r4dchain_scatter_small(
+    const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+    int32_t* __restrict__ cnt, uint32_t T, uint32_t n_expert, int32_t base, Protect prot,
+    int32_t* __restrict__ inv) {
+    r4d_chain_wait();
+    scatter_small_body<INV>(ids, sorted, off, cnt, T, n_expert, base, prot, inv);
+    r4d_chain_done();
 }
 
 }  // namespace

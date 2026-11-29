@@ -50,7 +50,7 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test chatparse_gemma4_test chatparse_inkling
 # relayout_iqr_test holds the IQR relayout to the stored form r4d_iqr.h describes, so it also
 # compiles r4d_iqr_layout.cpp.
 set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_test
-                             ernie_dspark_shape_parity_test ernie_pins_test)
+                             ernie_dspark_shape_parity_test ernie_pins_test ar_slot_sizing_test)
 add_executable(r3d_moe_iqr_host r3d_moe_iqr_host.cpp ../libr3d/r3dh_moe_iqr_layout.cpp)
 target_link_libraries(r3d_moe_iqr_host PRIVATE radiance::abi)
 add_test(NAME r3d_moe_iqr_host COMMAND r3d_moe_iqr_host)
@@ -326,6 +326,11 @@ foreach(t ${RAD_TESTS})
     add_executable(${n} ${t})
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
   endif()
+  if(n STREQUAL "chain_rows_test")
+    # The CHAINROWS row gate (libr4d/r4d_chain_rows.h): the header alone -- no plugin, no card --
+    # so the test forks per configuration (the limit is read once per process).
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR})
+  endif()
   if(n IN_LIST RAD_TESTS_WITH_LEGACY)
     target_link_libraries(${n} PRIVATE rad_legacy_toolparse)
   endif()
@@ -369,6 +374,23 @@ foreach(t ${RAD_TESTS})
                                  ${RAD_PLUGIN_OUT}/kernels/libref.so)
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n STREQUAL "chain_groups_test")
+    # rad_kernel_chain's row groups (libr4d/r4d_chain_groups.h), host side: the plugin is dlopen'd
+    # for its row table and every row is asked, once a configuration (R4D_CHAIN_GROUPS is read once
+    # per process, so the test forks per configuration). No card is touched, but the plugin is a HIP
+    # library, so loading it needs the HIP runtime.
+    # No plugin path argument: argv is the harness's own pattern list (rad_test.h), so a path there
+    # would read as a case-name filter and select nothing. The test finds the plugin through
+    # $RADIANCE_HOME, which the card environment below sets, as the other host tests do.
+    if(RAD_HIP_FOUND AND TARGET libr4d)
+      add_dependencies(${n} libr4d)
+      target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR})
+      add_test(NAME ${n} COMMAND ${n})
+      set_tests_properties(${n} PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
@@ -817,12 +839,17 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_posemb.hip ${R4D_DIR}/r4d_ple_conv_bf16.hip
                 ${R4D_DIR}/r4d_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${R4D_DIR}/r4d_attn_res.hip ${R4D_DIR}/r4d_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
-                ${R4D_DIR}/r4d_ds41_walk.hip)
+                ${R4D_DIR}/r4d_ds41_walk.hip
+                ${R4D_DIR}/r4d_encoder_bf16.hip)   # cast_f32_bf16: the chained narrowing of test_ernie_chain3
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk ernie_small)
+                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk ernie_small
+                  ar_gather_chunk ar_gather_counts)
 if(TARGET libref)
   list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_ernie_hca.hip ${R4D_DIR}/r4d_ernie_dspark.hip ${R4D_DIR}/r4d_ernie_mhc.hip ${R4D_DIR}/r4d_ernie_ops.hip)
-  list(APPEND R4D_EMU_TESTS ernie_hca_origin ernie_hca_block ernie_dspark ernie_hca_state mhc_pin ernie_dsa_tiled ernie_dsa_select ernie_hca_pipe ernie_latent_fp8 ernie_latent_i8 ernie_latent_bf16id row_identity pair_pin)
+  list(APPEND R4D_EMU_TESTS ernie_hca_origin ernie_hca_block ernie_dspark ernie_hca_state mhc_pin ernie_dsa_tiled ernie_dsa_select ernie_hca_pipe ernie_latent_fp8 ernie_latent_i8 ernie_latent_bf16id ernie_latent_split row_identity pair_pin ernie_chain ernie_chain3 ernie_chain3b gemm_chain)
+  # normq_strided / gateq_strided (tests/r4d_emu/test_normq_strided.cpp, test_gateq_strided.cpp) are NOT registered:
+  # r4d_fused_quant.hip includes r4d_ar_seq.h, which needs the device's __HIP_MEMORY_SCOPE_SYSTEM / wall_clock64
+  # and does not compile under the emulator. The fused ops are covered by the host plugin tests and the card arm.
   list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_ernie_mla.hip ${R4D_DIR}/r4d_fp8_f32scale.hip ${R4D_DIR}/r4d_moe_mxfp4.hip
                 ${R4D_DIR}/r4d_moe.hip ${R4D_DIR}/r4d_gemm_bf16_nt_m16.hip ${R4D_DIR}/r4d_gemm_bf16_nt_m64.hip ${R4D_DIR}/r4d_gemm_bf16_nt_tiled.hip)
   list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_shapes.cpp)   # r4d_shape_ernie_dsa_topk_tiled: the direct callback tests of r4d_emu_ernie_dsa_tiled
@@ -879,6 +906,9 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
   endif()
   if(TARGET r4d_emu_ernie_hca_pipe)
     add_dependencies(r4d_emu_ernie_hca_pipe libref)
+  endif()
+  if(TARGET r4d_emu_ernie_latent_split)
+    add_dependencies(r4d_emu_ernie_latent_split libref)
   endif()
   set(R4D_EMU_BUILT ON)
 else()
@@ -966,8 +996,57 @@ if(R4D_EMU_BUILT AND TARGET engine_e2e_test AND TARGET r4d_emu_kernels)
   target_compile_definitions(engine_e2e_test PRIVATE RAD_E2E_EMU_POLL_PLUGIN="$<TARGET_FILE:emu_poll_plugin>")
   add_dependencies(engine_e2e_test emu_poll_plugin)
 endif()
+# r4d_emu_ar8_twoshot: the OUTPUT BITS of the eight-rank exact two-shot all-reduce (libr4d/r4d_ar_twoshot_Nrank_exact.hip; lockstep, ring and
+# split forms; bf16) on the host SIMT emulator, one host thread a rank, against the fp32 ascending-rank sum libref defines. See the test's header.
+# Its own build, outside the r4d_emu_kernels object library and its test loop: emu.cpp is compiled again here with -DEMU_THREAD_LOCAL (a
+# per-thread scheduler; no other test gets it), and the kernels come from the .hip cut at its "// --- host side ---" marker (the host launcher
+# there spells its launch with <<<>>>, which is not C++), written to the build tree at configure time. Needs a clang++ (as the rest of r4d_emu)
+# on x86-64. OFF by default until it has been built once on a clang host: ON registers the test and puts it in the default build.
+option(RAD_R4D_EMU_AR8 "build and register r4d_emu_ar8_twoshot (8-rank exact two-shot all-reduce on the host emulator)" OFF)
+if(RAD_R4D_EMU_AR8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT RAD_ASAN AND NOT RAD_TSAN)
+  set(_ar8_cxx "")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(_ar8_cxx ${CMAKE_CXX_COMPILER})
+  elseif(R4D_EMU_CXX)
+    set(_ar8_cxx ${R4D_EMU_CXX})
+  else()
+    find_program(RAD_EMU_CLANG NAMES clang++ DOC "clang++ that builds tests/r4d_emu when the C++ compiler is not clang")
+    set(_ar8_cxx ${RAD_EMU_CLANG})
+  endif()
+  set(_ar8_src ${R4D_DIR}/r4d_ar_twoshot_Nrank_exact.hip)
+  file(READ ${_ar8_src} _ar8_text)
+  string(FIND "${_ar8_text}" "// --- host side ---" _ar8_pos)
+  if(_ar8_cxx AND NOT _ar8_pos EQUAL -1)
+    string(SUBSTRING "${_ar8_text}" 0 ${_ar8_pos} _ar8_dev)
+    set(_ar8_gendir ${CMAKE_CURRENT_BINARY_DIR}/r4d_emu_ar8)
+    set(_ar8_gen ${_ar8_gendir}/ar8_twoshot_device.inc)
+    set(_ar8_old "")
+    if(EXISTS ${_ar8_gen})
+      file(READ ${_ar8_gen} _ar8_old)
+    endif()
+    if(NOT _ar8_old STREQUAL _ar8_dev)
+      file(WRITE ${_ar8_gen} "${_ar8_dev}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_ar8_src})
+    set(_ar8_exe ${CMAKE_BINARY_DIR}/tests/r4d_emu_ar8_twoshot)
+    add_custom_command(OUTPUT ${_ar8_exe}
+      COMMAND ${_ar8_cxx} -std=c++20 -O2 -pthread -fno-strict-aliasing -ffp-contract=off -Wno-psabi -DEMU_THREAD_LOCAL
+              -I${R4D_EMU}/emu -I${R4D_EMU} -I${_ar8_gendir} -I${CMAKE_SOURCE_DIR}/abi -I${R4D_DIR}
+              ${R4D_EMU}/test_ar8_twoshot.cpp ${R4D_EMU}/emu/emu.cpp -o ${_ar8_exe}
+      DEPENDS ${R4D_EMU}/test_ar8_twoshot.cpp ${R4D_EMU}/emu/emu.cpp ${R4D_EMU}/emu/hip/hip_runtime.h ${R4D_EMU}/emu/hip/hip_bf16.h
+              ${_ar8_gen} ${R4D_DIR}/r4d_ar_wide.h ${R4D_DIR}/r4d_ar_seq.h ${R4D_DIR}/r4d_ar_shards.h ${R4D_DIR}/r4d_ar_arc.h
+              ${R4D_DIR}/r4d_chain.h ${R4D_DIR}/r4d_chain_rows.h ${R4D_DIR}/r4d.h
+      COMMENT "Building r4d_emu_ar8_twoshot with ${_ar8_cxx}"
+      VERBATIM)
+    add_custom_target(r4d_emu_ar8_twoshot_build ALL DEPENDS ${_ar8_exe})
+    add_test(NAME r4d_emu_ar8_twoshot COMMAND ${_ar8_exe})
+    set_tests_properties(r4d_emu_ar8_twoshot PROPERTIES LABELS r4d_emu TIMEOUT ${RAD_TEST_TIMEOUT})
+  else()
+    message(WARNING "r4d_emu_ar8_twoshot not registered: no clang++, or the host-side marker is gone from ${_ar8_src}")
+  endif()
+endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk ar_gather_chunk ar_gather_counts)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   if(TARGET libref)
@@ -1018,6 +1097,10 @@ if(R4D_EMU_BUILT)
     add_test(NAME r4d_emu_ernie_latent_fp8
              COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_ernie_latent_fp8 $<TARGET_FILE:libref>)
     set_tests_properties(r4d_emu_ernie_latent_fp8 PROPERTIES LABELS r4d_emu TIMEOUT ${RAD_TEST_TIMEOUT}
+                         ENVIRONMENT "${RAD_TEST_ENV}")
+    add_test(NAME r4d_emu_ernie_latent_split
+             COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_ernie_latent_split $<TARGET_FILE:libref>)
+    set_tests_properties(r4d_emu_ernie_latent_split PROPERTIES LABELS r4d_emu TIMEOUT ${RAD_TEST_TIMEOUT}
                          ENVIRONMENT "${RAD_TEST_ENV}")
     # kv-fp8-latent v2: the i8_ds_mla latent writer and reader
     add_test(NAME r4d_emu_ernie_latent_i8
@@ -1070,7 +1153,7 @@ if(R4D_EMU_BUILT)
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
                        r4d_emu_dsa r4d_emu_lili r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
-                       r4d_emu_inkling r4d_emu_ds41mr
+                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_ar_gather_chunk r4d_emu_ar_gather_counts
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
   set_tests_properties(r4d_emu_ds41walk PROPERTIES LABELS "r4d_emu" TIMEOUT 900)

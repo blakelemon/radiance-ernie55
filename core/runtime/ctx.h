@@ -288,6 +288,8 @@ public:
 
     void* weight_ptr(rad_weight w);
     void* buf_ptr(rad_buf b);
+    /* The lane the next issue launches on (rad_lane_of). */
+    int   lane_of() const { return lane_; }
     /* The group-local position of model layer `layer` in the binding's layer_slot, or -1: the
      * index of its host mirror row (rad_kv_layer_index). */
     int64_t kv_layer_index(rad_kvgroup g, int layer) const;

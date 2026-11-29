@@ -165,15 +165,16 @@ const DSPARK_RULES = [
   "dspark.markov_w1=cast:dtype=bf16",
 ];
 
-function buildCheckpoint(name) {
+function buildCheckpoint(name, geoOverride = {}, hgeoOverride = {}) {
+  const geo = {...GEO, ...geoOverride}, hgeo = {...HGEO, ...hgeoOverride};
   const dir = path.join(h.tmpRoot, name);
   const kinds = ["M", "H", "M", "H", "H", "H", "H"];   // 4 target layers + 3 draft layers (HCA, no compressor)
-  const cfgTotal = fx.config(kinds, 1, OVER, GEO, HGEO);
+  const cfgTotal = fx.config(kinds, 1, OVER, geo, hgeo);
   const realistic = ts => ts.map(t => (t.dtype === "BF16" && t.shape.length === 2 && !t.name.includes("embed") && !t.name.includes("vha"))
     ? {...t, data: scaleBuf(t.data, 1.0 / Math.sqrt(t.shape[1]))} : t);
   const stats = {nMx: 0, nFp8: 0};
   fx.build(dir, cfgTotal, {
-    seed: SEED, geo: GEO, h: HGEO,
+    seed: SEED, geo, h: hgeo,
     mutate: ts0 => {
       const ts = ts0.map(renameDraft).filter(t => !(t.name.startsWith("model.mtp.") && t.name.includes(".core_attention.compressor.")));
       return [...realistic(ts), ...dsparkTensors(SEED)].flatMap(t => {

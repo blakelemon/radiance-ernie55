@@ -670,6 +670,58 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------- gate_quant_fp8 */
+/* `g`, `x` -> `q`, `scale`, `out_bf16`?
+ *
+ * Two-operand form of gated_quant_fp8: the gate `g` and the up `x` in their own [M, n] buffers (a
+ * gated attention's o_proj, the gate a column of the [q|gate] projection), each at its own row
+ * pitch. Unlike the packed gated_quant_fp8, the activation is ROUNDED TO BF16 before the product,
+ * as the unfused `act_mul` stores it, so the codes and `out_bf16` are the pair's bytes.
+ * `act` defaults to sigmoid (the device's mode 1); silu (0) and none (2) are the other modes. */
+int ref_gate_quant_fp8(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *g = &a->t[0], *x = &a->t[1], *q = &a->t[2], *s = &a->t[3];
+    const RadTensor* ob = t_in(a, 4);
+    if (!g->data || !x->data || !q->data || !s->data) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0);
+    static const char* kActs[] = { "silu", "sigmoid", "none" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 1));
+    if (n <= 0) return RAD_E_SHAPE;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    int64_t grp = p_int(a, "group", 0);
+    if (grp <= 0 || grp > n) grp = n;
+    const int64_t ngrp = (n + grp - 1) / grp;
+    const int64_t rows = numel(x) / n;
+    if (rows <= 0 || numel(g) < rows * n || numel(q) < rows * n || numel(s) < rows * ngrp)
+        return RAD_E_SHAPE;
+    if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
+
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        std::vector<float> v((size_t)n);
+        const int64_t gb = rowoff(g, r, n), gs = laststride(g);
+        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
+        const int64_t obb = ob ? rowoff(ob, r, n) : 0;
+        const int64_t obs = ob ? laststride(ob) : 1;
+        for (int64_t i = 0; i < n; ++i) {
+            const float gv = ldt(g, gb + i * gs);
+            const float xv = ldt(x, xb + i * xs);
+            uint16_t h;
+            if (act == 2) {
+                h = f32_to_bf16(gv * xv);
+            } else {
+                const float ab = act == 0 ? gv / (1.0f + expf(-gv)) : 1.0f / (1.0f + expf(-gv));
+                const uint16_t abb = f32_to_bf16(ab);            /* the activation rounded to bf16 */
+                h = f32_to_bf16(bf16_to_f32(abb) * xv);          /* then the product, rounded */
+            }
+            if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
+            v[(size_t)i] = bf16_to_f32(h);
+        }
+        fp8_row(v.data(), n, grp, q, s, r);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------- gemm_nt_q_gated */
 /* `a`, `a_scale`, `b`w, `b_scale`w -> `q`, `scale`, `out_bf16`?
  *

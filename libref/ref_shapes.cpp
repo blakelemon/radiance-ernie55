@@ -2669,17 +2669,55 @@ int ref_ernie_vha_apply_shape(const RadParam* p, int n_p, int operand, RadOpdDes
  * cache [pages, 1, bs, row bytes] INOUT. */
 int ref_ernie_mla_latent_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), L = gi(p, n_p, "latent_dim", 0), R = gi(p, n_p, "rope_dim", 0),
-                  bs = gi(p, n_p, "block_size", 0), qb = gi(p, n_p, "quant_block", 128);
+                  bs = gi(p, n_p, "block_size", 0), qb = gi(p, n_p, "quant_block", 128),
+                  sw = gi(p, n_p, "split_world", 1), sr = gi(p, n_p, "split_rank", 0);
     const char* lay = gs(p, n_p, "kv_layout");
     const int lb = lay && !std::strcmp(lay, "i10_ds_mla") ? 2 : lay && !std::strcmp(lay, "i12_ds_mla") ? 4 : lay && !std::strcmp(lay, "bf16_ds_mla") ? 8 : 0;   /* low bits of the integer rows */
     const int64_t lob = lb ? L * lb / 8 : 0;   /* packed low-bit bytes */
     if (M < 1 || L < 1 || R < 1 || bs < 1 || qb < 1 || L % qb || (lb && (qb * lb) % 8)) return RAD_E_UNSUPPORTED;
+    const int64_t rowbytes = L + lob + 4 * (L / qb) + 2 * R;
+    if (sw < 1 || sr < 0 || sr >= sw || bs % sw != 0 || rowbytes % sw != 0) return RAD_E_UNSUPPORTED;
     const int64_t nb = (M + bs - 1) / bs + 2;
     Opd o;
     o.t((uint32_t)RAD_BF16, { M, L + R });
     o.t_idx({ M }, nb * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);
-    o.t((uint32_t)RAD_U8, { nb, 1, bs, L + lob + 4 * (L / qb) + 2 * R });
+    o.t((uint32_t)RAD_U8, { nb, 1, bs, rowbytes / sw });
     return o.finish("ernie_mla_latent_store", operand, out);
+}
+/* ernie_latent_need: slots [M, width] drawn over the whole cache, need [world * cap] with cap = M * width
+ * (the distinct slots of one owner never exceed the row band, so this is always enough), sl2 [M, width],
+ * lp_cnt [world] (owner o's distinct-slot count).
+ * block_size (REQUIRED, 1..64 and a multiple of world), max_ctx and max_seqs (absent = 0) describe the
+ * device kernel's scratch, not libref's shapes, but the launch path refuses the same geometry, so this
+ * callback must too. */
+int ref_ernie_latent_need_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), width = gi(p, n_p, "width", 0), world = gi(p, n_p, "world", 1),
+                  bs = gi(p, n_p, "block_size", 0), max_ctx = gi(p, n_p, "max_ctx", 0),
+                  max_seqs = gi(p, n_p, "max_seqs", 0);
+    if (M < 1 || width < 1 || world < 1) return RAD_E_UNSUPPORTED;
+    if (bs < 1 || bs > 64 || bs % world != 0 || max_ctx < 0 || max_seqs < 0) return RAD_E_UNSUPPORTED;
+    const int64_t cap = M * width;
+    Opd o;
+    o.t_idx({ M, width }, 640, -1, 0);                 /* slots: physical slots in [0, 640) */
+    o.t_idx({ world * cap }, 0, -1, 0);                /* need, OUT */
+    o.t_idx({ M, width }, 0, -1, 0);                   /* sl2, OUT */
+    o.t((uint32_t)RAD_I32, { world });                 /* lp_cnt, OUT: owner o's distinct-slot count */
+    o.skip();                                          /* cache -- optional (absent = the bitmap covers every page id) */
+    return o.finish("ernie_latent_need", operand, out);
+}
+/* ernie_latent_pack: a packed split cache [pages, 1, block_size, Rw] and a send [cap, R] with pages 2,
+ * cap = block_size, Rw 16; need is this rank's segment, every entry the slot `rank` owns (a valid draw).
+ * lp_cnt is optional and not passed (absent = the whole segment). */
+int ref_ernie_latent_pack_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t world = gi(p, n_p, "world", 1), rank = gi(p, n_p, "rank", 0), bs = gi(p, n_p, "block_size", 0);
+    if (world < 1 || rank < 0 || rank >= world || bs < 1 || bs % world != 0) return RAD_E_UNSUPPORTED;
+    const int64_t pages = 2, cap = bs, Rw = 16;
+    Opd o;
+    o.t_idx({ world * cap }, 0, rank, 0);              /* need: the segment all of slot `rank` (owned by this rank) */
+    o.t((uint32_t)RAD_U8, { pages, 1, bs, Rw });       /* cache, the split layer */
+    o.t((uint32_t)RAD_U8, { cap, Rw * world });        /* send */
+    o.skip();                                          /* lp_cnt -- optional */
+    return o.finish("ernie_latent_pack", operand, out);
 }
 int ref_ernie_mla_sparse_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0), L = gi(p, n_p, "latent_dim", 0),
@@ -3298,6 +3336,19 @@ int ref_gated_quant_fp8_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     return o.finish("gated_quant_fp8", operand, out);
 }
 
+int ref_gate_quant_fp8_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
+    Opd o;
+    o.t(D, { M, n });                       /* g, the gate */
+    o.t(D, { M, n });                       /* x, the up */
+    o.t((uint32_t)RAD_F8E4M3, { M, n });    /* q */
+    o.t((uint32_t)RAD_F32, { M, ng });      /* scale */
+    o.t((uint32_t)RAD_BF16, { M, n });      /* out_bf16 */
+    return o.finish("gate_quant_fp8", operand, out);
+}
+
 /* `N` is the weight's rows, twice the fused width: the quantised output is [M, N/2]. */
 int ref_gemm_nt_q_gated_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
@@ -3666,6 +3717,7 @@ int ref_all_gather_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     Opd o;
     o.t(D, { numel });                               /* x */
     o.t(D, { numel * W });                           /* y -- rank r's contribution at r * numel */
+    o.skip();                                        /* counts -- optional */
     return o.finish("all_gather", operand, out);
 }
 

@@ -763,13 +763,14 @@ static const RadOperandSpec oGatedNorm[] = { OPD("x"), OPD("z"), WGT("w"), OUT("
 
 /* ---- collectives -------------------------------------------------------------------------- */
 static const RadParamSpec pAllReduce[]   = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"),
-                                             P_INT("exact"), P_INTO("min_bytes"), P_INTO("hops"),
-                                             P_INTO("overlap") };
+                                             P_INT("exact"), P_INTO("min_bytes"), P_INTO("ti8_mode"),
+                                             P_INTO("hops"), P_INTO("overlap") };
 static const RadOperandSpec oAllReduce[] = { INOUT("x"), OUT_O("y") };
 
 static const RadParamSpec pAllGather[]   = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"),
-                                             P_INTO("row") };
-static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y") };
+                                             P_INTO("row"), P_INTO("count_unit") };
+/* `counts` (optional, i32 [world]) matches libref/libr4d; world_size 1 here, so the whole message always moves. */
+static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y"), OPD_O("counts") };
 
 /* ---- image generation --------------------------------------------------------------------- */
 static const RadParamSpec pLnMod[]   = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };

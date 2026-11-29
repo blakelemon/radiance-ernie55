@@ -5,10 +5,32 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace rad {
+
+/* The experiment switches' parser (draft.h): unset, empty, not a number, a trailing character or
+ * a value outside [lo, hi] all leave the default in place. */
+int draft_env_int(const char* v, int lo, int hi, int def) {
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0') return def;
+    if (x < (long)lo || x > (long)hi) return def;
+    return (int)x;
+}
+
+double draft_env_real(const char* v, double lo, double hi, double def) {
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    if (end == v || *end != '\0' || !std::isfinite(x)) return def;
+    if (x < lo || x > hi) return def;
+    return x;
+}
 
 namespace {
 
@@ -65,6 +87,18 @@ int DraftController::configure(const Params& p) {
     }
     plain_probe_at_ = -(int64_t)RAD_SCHED_MAX_SPEC * 4096;
     n_zero_ = n_probe_ = n_zero_moves_ = 0;
+    /* The experiment switches (draft.h), read once, here: unset or invalid keeps the defaults, so
+     * the policy is bit for bit what it was. */
+    cost_.set_fit(draft_env_int(std::getenv("RADIANCE_DRAFT_COST_FIT"), 0, 1, 0) != 0);
+    plain_.set_fit(cost_.fit());
+    cost_warm_ = draft_env_int(std::getenv("RADIANCE_DRAFT_COST_WARM"), 1, 1024, 0);
+    cost_warm_seen_ = 0;
+    prior_half_life_ = draft_env_real(std::getenv("RADIANCE_DRAFT_PRIOR_HALFLIFE"), 1.0, 1024.0,
+                                      kPriorHalfLifeSeqs);
+    prior_min_seqs_ = draft_env_int(std::getenv("RADIANCE_DRAFT_PRIOR_MINSEQS"), 1, 64,
+                                    kPriorMinSeqs);
+    trace_ = draft_env_int(std::getenv("RADIANCE_DRAFT_TRACE"), 1, 100000, 0);
+    trace_seen_ = 0;
     set_backoff(p.backoff);
     if (adapt_)
         RAD_INFO("draft depth: adaptive, %d..%d; a sequence stops at the first draft emitted less "
@@ -106,6 +140,15 @@ void DraftController::observe(int drafted, int accepted) {
 /* ------------------------------------------------------------------ the step's cost */
 void DraftController::step_time(int q_rows, double ms, int n_rows, double tokens) {
     if (!adapt_) return;
+    /* B (draft.h): the first cost_warm_ valid samples are the cold start, not samples of a step:
+     * they feed neither cost_ nor depth 0's per-class statistics. timed_ stays "samples cost_
+     * took" (its only reader, plan_zero, reads it as exactly that), so it does not advance here
+     * either. */
+    if (cost_warm_ > 0 && cost_warm_seen_ < cost_warm_ && q_rows >= 1 && ms > 0.0 &&
+        std::isfinite(ms)) {
+        ++cost_warm_seen_;
+        return;
+    }
     cost_.sample(q_rows, ms);
     if (q_rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
     ++timed_;
@@ -160,7 +203,7 @@ int DraftController::stop_of(const float* a) const {
 
 double DraftController::prior_at(int j) const {
     if (j < 0 || j >= RAD_SCHED_MAX_SPEC) return 0.0;
-    return prior_n_ >= kPriorMinSeqs ? (double)prior_[j] : kPrior;
+    return prior_n_ >= prior_min_seqs_ ? (double)prior_[j] : kPrior;
 }
 
 void DraftController::start(DraftAdapt& s) const {
@@ -175,7 +218,7 @@ void DraftController::start(DraftAdapt& s) const {
 
 void DraftController::adapt_retire(const DraftAdapt& s) {
     if (!adapt_ || s.depth <= 0 || (double)s.n[0] < kHalfLife) return;
-    const double w = settle_weight(kPriorHalfLifeSeqs, prior_n_);
+    const double w = settle_weight(prior_half_life_, prior_n_);
     for (int j = 0; j < p_.max_depth; ++j)
         prior_[j] = prior_n_ ? (float)((double)prior_[j] + w * ((double)s.a[j] - (double)prior_[j]))
                              : s.a[j];
@@ -243,6 +286,8 @@ int DraftController::adapt_observe(DraftAdapt& s, int drafted, int accepted) con
 /* ------------------------------------------------------------------ the step */
 int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
     if (!adapt_ || n_seq <= 0) return step_d_;
+    /* D (draft.h): the trace line names the depth this step started from. */
+    const int prev_d = step_d_;
     if (n_rows < n_seq) n_rows = n_seq;
     const int M = p_.max_depth;
 
@@ -297,7 +342,79 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
         plan_zero(tok, drafts, plain, n_rows);
         zero_run_ = zero_now() ? (zero_run_ < INT32_MAX ? zero_run_ + 1 : zero_run_) : 0;
     }
+    /* D: every trace_-th drafting step, one line to stderr; nothing at all when it is off. A
+     * "drafting step" is one that plans D >= 1: cycles held at D = 0 (depth 0, a plain probe) do
+     * not count, so `step` in the line is a count of drafting steps. The whole guard is skipped
+     * when the trace is off, so an unset switch does no work here. */
+    if (trace_ > 0 && step_depth() >= 1) {
+        ++trace_seen_;
+        if (trace_seen_ % trace_ == 0) trace_step(n_seq, n_rows, tok, drafts, prev_d);
+    }
     return step_depth();
+}
+
+/* D (draft.h): format one line, under about 600 characters at the deployment's depth. Reads only
+ * what plan_step already computed; it changes no state. `cycle` is depth 0's cycle count
+ * (draft.h), which stands at 0 while depth 0 is off; `step` counts the drafting steps planned. The
+ * expected tokens are the gain's numerator, tok[d] plus the rows that draft nothing.
+ *
+ * The caller emits the result with one fwrite (or a test's sink): stderr is unbuffered, so the
+ * many fprintf calls this replaces were each a write(2) -- both a cost added to the very step time
+ * being measured and a line another thread's log output could tear. The appends are bounded and
+ * reserve the last two bytes for '\n' and its null, so an overflowing record is marked "..." and
+ * remains terminated. */
+int DraftController::format_trace(char* buf, int cap, int n_seq, int n_rows, const double* tok,
+                                  const int* drafts, int prev_d) const {
+    const int M = p_.max_depth;
+    const int D = step_depth();
+    const int d_at = D >= 0 && D <= M ? D : 0;
+    const double plain = (double)(n_rows - n_seq);
+    int  off = 0;
+    bool truncated = false;
+    auto add = [&](const char* fmt, ...) {
+        if (off >= cap - 1) { truncated = true; return; }
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = std::vsnprintf(buf + off, (size_t)(cap - off), fmt, ap);
+        va_end(ap);
+        if (n < 0 || n >= cap - off) {
+            truncated = true;
+            off = cap - 1;                         /* vsnprintf's would-be length */
+        } else {
+            off += n;
+        }
+        if (off > cap - 2) {                       /* keep room for '\n' and the null */
+            off = cap - 2;
+            truncated = true;
+        }
+    };
+    add("radiance: draft ctl: cycle %lld step %lld seq %d rows %d D %d prev %d q %d |",
+        (long long)cycles_, (long long)trace_seen_, n_seq, n_rows, D, prev_d,
+        n_rows + drafts[d_at]);
+    for (int d = 1; d <= M; ++d)
+        add(" %d:%.3f:%.3f:%lld", d, tok[d] + plain, step_cost(n_rows + drafts[d]),
+            (long long)cost_.samples(n_rows + drafts[d]));
+    add(" | prior");
+    for (int j = 0; j < M; ++j) add(" %.3f", prior_at(j));
+    add(" | fit %d warm %d half-life %.1f minseqs %lld", cost_.fit() ? 1 : 0, cost_warm_,
+        prior_half_life_, (long long)prior_min_seqs_);
+    if (truncated) {
+        off = off > 3 ? off - 3 : 0;
+        buf[off++] = '.';
+        buf[off++] = '.';
+        buf[off++] = '.';
+    }
+    buf[off++] = '\n';
+    buf[off] = '\0';
+    return off;
+}
+
+void DraftController::trace_step(int n_seq, int n_rows, const double* tok, const int* drafts,
+                                 int prev_d) const {
+    char buf[2048];
+    const int n = format_trace(buf, (int)sizeof(buf), n_seq, n_rows, tok, drafts, prev_d);
+    if (trace_sink_) trace_sink_->append(buf, (size_t)n);
+    else std::fwrite(buf, 1, (size_t)n, stderr);
 }
 
 /* Depth 0, after the drafting depth is chosen: whether this cycle runs at D = 0 instead. The

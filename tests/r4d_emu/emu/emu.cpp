@@ -9,6 +9,16 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* EMU_THREAD_LOCAL (set only for r4d_emu_ar8_twoshot, which runs one rank a host thread): the scheduler and the
+ * per-launch scratch below become per-OS-thread, so several threads may each run a launch of their own at once.
+ * Not defined for any other test, whose objects are unchanged. The emulated threads of one launch stay fibers
+ * of the one OS thread that made it. emu_last_kernel / emu_last_block / emu_grids stay shared (diagnostics). */
+#ifdef EMU_THREAD_LOCAL
+#define EMU_TLS thread_local
+#else
+#define EMU_TLS
+#endif
+
 /* ---- the context switch: callee-saved registers and the stack pointer (x86-64 SysV) */
 extern "C" void emu_switch(void** save_sp, void* new_sp);
 asm(R"(
@@ -70,7 +80,8 @@ struct Sched {
     /* bumped by every barrier arrival and every lane's return: a round that leaves it unchanged
      * made no progress */
     uint64_t progress = 0;
-} S;
+};
+EMU_TLS Sched S;
 
 /* Hands the core to the next live fiber of the round, in thread order, or back to the scheduler
  * after the last: the order fibers run in is the scheduler's own, at one switch a hand-off. */
@@ -88,12 +99,12 @@ void yield() {
 /* Lanes of wave `w` that have not returned. A cross-lane op on the card runs over the active lanes:
  * a lane that has returned takes no part, and the op completes without it (a read of its value is
  * the kernel's bug, which the exchange poisons below). */
-int g_wmma_pending[64];   /* the wave exchange now forming is a WMMA's, which every lane must join */
+EMU_TLS int g_wmma_pending[64];   /* the wave exchange now forming is a WMMA's, which every lane must join */
 /* The lanes that had returned when the wave's last exchange completed: their slots hold no value
  * for it. Taken at completion, not at read time -- a lane that posted and then returned before a
  * slower lane read the exchange still contributed. The next completion needs every live lane to
  * arrive, so a lane reads this before it can be overwritten. */
-unsigned g_absent[64];
+EMU_TLS unsigned g_absent[64];
 unsigned wave_done_mask(int w);
 unsigned wave_done_mask(int w) { return S.wdone[w]; }
 int wave_alive(int w) { return S.walive[w]; }
@@ -140,6 +151,7 @@ EmuIdx& emu_grid_dim() { return S.gdim; }
  * what a second stream does to device memory while the threads of one block are at different points. */
 void (*emu_barrier_hook)(unsigned bx, unsigned by) = nullptr;
 bool (*emu_launch_tap)(EmuLaunchRec&) = nullptr;
+void (*emu_launch_log)(const char*) = nullptr;
 void __syncthreads() {
     Fiber& me = S.f[S.cur];
     const unsigned g = S.gen;
@@ -379,9 +391,9 @@ emu_v8s emu_load_tr_b128(const void*) {
 
 /* Dynamic LDS: a mapping whose last page is inaccessible, the buffer placed against it with its
  * start 16-byte aligned, refilled with a poison pattern for every block. */
-static char* g_lds_map = nullptr;
-static size_t g_lds_map_len = 0;
-static char* g_lds = nullptr;
+static EMU_TLS char* g_lds_map = nullptr;
+static EMU_TLS size_t g_lds_map_len = 0;
+static EMU_TLS char* g_lds = nullptr;
 void* emu_dyn_lds() { return g_lds; }
 static void lds_reserve(size_t bytes) {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);

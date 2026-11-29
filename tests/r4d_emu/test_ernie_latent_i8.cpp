@@ -246,6 +246,95 @@ static void run_geo(const Geo& g) {
     }
 }
 
+/* ---------------------------------------------------------------- the token-split writer (split_world W / split_rank r) for THIS layout
+ * The cache is [pages, 1, block_size, row / W] u8, rank r stores the slots s with s % W == r at byte
+ * (s / block_size) * cache.stride[0] + ((s % block_size) / W) * row, and every rank validates every row. */
+struct SplitRow { int slot, row; };
+static int run_split_store(RadLaunchFn fn, const StoreGeo& g, int W, int r, bool explicit_split,
+                           std::vector<uint16_t>& src, std::vector<int32_t>& slots, std::vector<uint8_t>& cache) {
+    const int M = (int)slots.size();
+    RadParam p[8] = {pi("M", M), pi("latent_dim", g.L), pi("rope_dim", g.R), pi("block_size", g.bs), pi("quant_block", g.qb), ps("kv_layout", g_lay)};
+    int np = 6;
+    if (explicit_split) { p[np++] = pi("split_world", W); p[np++] = pi("split_rank", r); }
+    RadTensor t[3] = {t2(src.data(), RAD_BF16, M, g.L + g.R), t1(slots.data(), RAD_I32, M),
+                      t4(cache.data(), RAD_U8, g.pages, 1, g.bs, g.rowb() / (W > 1 ? W : 1))};
+    RadArgs a{t, 3, p, np};
+    return fn(&a, nullptr);
+}
+static void split_store_equal(const std::string& name, const StoreGeo& g, int W, std::vector<uint16_t>& src,
+                              std::vector<int32_t>& slots, const std::vector<SplitRow>& rows) {
+    const int n = g.pages * g.bs, w = g.rowb() / W;
+    std::vector<uint8_t> base((size_t)n * w);
+    for (size_t i = 0; i < base.size(); ++i) base[i] = (uint8_t)(0xA5u ^ (unsigned)i);
+    /* the unsplit device bytes of each row, computed once: (b) an owned slot's split row is the unsplit row, an unowned one keeps the pre-fill */
+    std::vector<std::vector<uint8_t>> unsplit(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        std::vector<uint8_t> full((size_t)n * g.rowb(), 0x5A);
+        std::vector<int32_t> sl = {rows[i].slot};
+        std::vector<uint16_t> xs(src.begin() + (size_t)rows[i].row * (g.L + g.R), src.begin() + (size_t)(rows[i].row + 1) * (g.L + g.R));
+        if (run_split_store(r4d_rad_ernie_mla_latent_store, g, 1, 0, false, xs, sl, full) != RAD_OK) {
+            verdict(name + " unsplit store (slot " + std::to_string(rows[i].slot) + ")", false); return;
+        }
+        unsplit[i].assign(full.begin() + (size_t)rows[i].slot * g.rowb(), full.begin() + (size_t)(rows[i].slot + 1) * g.rowb());
+    }
+    for (int r = 0; r < W; ++r) {
+        std::vector<uint8_t> cd(base), cr(base);
+        const int rd = run_split_store(r4d_rad_ernie_mla_latent_store, g, W, r, true, src, slots, cd);
+        const int rr = run_split_store(g_ref["ernie_mla_latent_store"], g, W, r, true, src, slots, cr);
+        if (rd != RAD_OK || rr != RAD_OK) { verdict(name + " rank " + std::to_string(r) + " launch", false, rd != RAD_OK ? "device" : "libref"); return; }
+        check_exact(name + " rank " + std::to_string(r) + "/" + std::to_string(W), cd, cr);
+        std::vector<uint8_t> want(base);
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i].slot % W == r) {
+                const size_t at = (size_t)(rows[i].slot / g.bs) * g.bs * w + (size_t)((rows[i].slot % g.bs) / W) * g.rowb();
+                std::memcpy(want.data() + at, unsplit[i].data(), (size_t)g.rowb());
+            }
+        size_t bad = 0;
+        for (size_t i = 0; i < cd.size(); ++i) bad += cd[i] != want[i];
+        char d[64]; std::snprintf(d, sizeof d, "mismatch=%zu/%zu", bad, cd.size());
+        verdict(name + " split = unsplit on its owners, rank " + std::to_string(r) + "/" + std::to_string(W), cd == want, d);
+    }
+}
+static void split_cases() {
+    /* 328 B a row (i8: 256 + 0 + 8 + 64), 392 (i10: + 64 low bits), 456 (i12: + 128): every one divisible by 8, as is block_size 64 */
+    const StoreGeo g{256, 32, 128, 64, 3};
+    std::vector<uint16_t> src;
+    for (int m = 0; m < 16; ++m)
+        for (int c = 0; c < g.L + g.R; ++c) {
+            const int tile = c < g.L ? c / g.qb : 0;
+            float v = std::ldexp((m % 3 == 0 ? 0.5f : 1.0f) * (1.0f + 0.25f * ((m + c) % 7)), (tile + m) % 5 - 2);
+            if (c == 3 && m == 2) v = 0.0f;                     /* a zero under the floor */
+            if (c == 4 && m == 3) v = std::ldexp(1.0f, -140);   /* a subnormal */
+            src.push_back(f2b(v));
+        }
+    std::vector<int32_t> slots = {0, 1, 5, 7, 63, 64, 65, 127, 128, 130, 191, 190, 189, 66, 6, -1};
+    std::vector<SplitRow> rows;
+    for (size_t m = 0; m < slots.size(); ++m) if (slots[m] >= 0) rows.push_back({slots[m], (int)m});
+    for (int W : {2, 4, 8}) split_store_equal("split: L256 R32 qb128 bs64 " + std::to_string(g.rowb()) + "B W" + std::to_string(W), g, W, src, slots, rows);
+    /* the refusals: both refuse, with the cache untouched */
+    {
+        const int n = g.pages * g.bs;
+        struct Bad { const char* name; int W, r, w_override; };   /* w_override 0: a row / W cache; > 0: shape[3] is the FULL row */
+        const Bad bads[] = {{"split_world 3 with block_size 64", 3, 0, 0}, {"split_rank == split_world", 2, 2, 0}, {"negative split_rank", 2, -1, 0},
+                            {"cache.shape[3] is the full row, not row / W", 2, 0, g.rowb()}};
+        for (const Bad& b : bads) {
+            const int w = b.w_override ? b.w_override : g.rowb() / b.W;
+            std::vector<uint8_t> cd((size_t)n * w, 0x5A), cr(cd);
+            std::vector<int32_t> sl = {0, 1};
+            std::vector<uint16_t> xs(src.begin(), src.begin() + 2 * (g.L + g.R));
+            RadParam q[8] = {pi("M", 2), pi("latent_dim", g.L), pi("rope_dim", g.R), pi("block_size", g.bs), pi("quant_block", g.qb), ps("kv_layout", g_lay),
+                             pi("split_world", b.W), pi("split_rank", b.r)};
+            RadTensor td[3] = {t2(xs.data(), RAD_BF16, 2, g.L + g.R), t1(sl.data(), RAD_I32, 2), t4(cd.data(), RAD_U8, g.pages, 1, g.bs, w)};
+            RadTensor tr[3] = {td[0], td[1], t4(cr.data(), RAD_U8, g.pages, 1, g.bs, w)};
+            RadArgs ad{td, 3, q, 8}, ar{tr, 3, q, 8};
+            const int rd = r4d_rad_ernie_mla_latent_store(&ad, nullptr);
+            const int rr = g_ref["ernie_mla_latent_store"](&ar, nullptr);
+            const bool ok = rd == RAD_E_SHAPE && rr == RAD_E_SHAPE && cd == std::vector<uint8_t>(cd.size(), 0x5A) && cr == std::vector<uint8_t>(cr.size(), 0x5A);
+            verdict(std::string("split refusal: ") + b.name + " (libref " + std::to_string(rr) + ", device " + std::to_string(rd) + ")", ok);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     const char* ref_path = argc > 1 ? argv[1] : "/src/build-ernie55/libref.so";
     if (argc > 2) g_lay = argv[2];
@@ -253,6 +342,7 @@ int main(int argc, char** argv) {
     if (g_lb == 0 && std::strcmp(g_lay, "i8_ds_mla")) { std::fprintf(stderr, "layout must be i8_ds_mla, i10_ds_mla or i12_ds_mla\n"); return 2; }
     if (!load_libref(ref_path)) return 2;
     store_cases();
+    split_cases();
     const Geo geos[] = {
         {"release L512 R64 qb128 coop", 4, 512, 64, 128, 8, 6, 80, 3, 0.25f},
         {"release L512 R64 qb128 wave", 5, 512, 64, 128, 8, 4, 40, 9, -INFINITY},

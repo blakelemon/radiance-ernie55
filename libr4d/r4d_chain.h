@@ -23,6 +23,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include "rad_abi.h"
+#include "r4d_chain_rows.h"
 
 /* A kernel template's chain parameter, for a kernel that brackets its own body: `r4dchain`
  * instantiates the chained form and puts the name the backend knows a chained kernel by into the
@@ -155,7 +156,3 @@ __device__ __forceinline__ void r4d_chain_done() {
 }
 #endif  /* __HIP__ */
 
-/* A chained launch only at steps of up to 32 token rows: above that the waiting blocks hold room
- * a wide predecessor needs. */
-constexpr long long kR4dChainMaxRows = 32;
-inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }

@@ -5,6 +5,7 @@
  */
 #include "r4d_ernie_common.h"
 #include "r4d_ernie_verdict.h"
+#include "r4d_chain.h"
 #include "r4d_plugin.h"
 
 namespace r4d_ernie_dspark {
@@ -39,8 +40,10 @@ struct MHCStreamMeanArgs {
 };
 static_assert(sizeof(MHCStreamMeanArgs) <= 512, "MHCStreamMeanArgs exceeds AQL kernarg limit");
 
-/* Fast path: mult == 4, H % 8 == 0, unit inner strides -> 8 bf16 (uint4) per thread. */
-__global__ __launch_bounds__(256) void ernie_mhc_stream_mean_vec_kernel(MHCStreamMeanArgs A) {
+/* The body of either form, a __device__ function because both forms return early (a column past H,
+ * a row past M); every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained
+ * entry brackets the call rather than the body bracketing itself. */
+__device__ __forceinline__ void mhc_stream_mean_vec_body(MHCStreamMeanArgs A) {
     const int g = (int)blockIdx.x * 256 + (int)threadIdx.x;
     const int col = g * 8;
     const int m = (int)blockIdx.y;
@@ -68,7 +71,7 @@ __global__ __launch_bounds__(256) void ernie_mhc_stream_mean_vec_kernel(MHCStrea
 }
 
 /* General path: any mult (1..16), any H, any positive strides. */
-__global__ __launch_bounds__(256) void ernie_mhc_stream_mean_kernel(MHCStreamMeanArgs A) {
+__device__ __forceinline__ void mhc_stream_mean_body(MHCStreamMeanArgs A) {
     const int col = (int)blockIdx.x * 256 + (int)threadIdx.x;
     const int m = (int)blockIdx.y;
     if (col >= A.H || m >= A.M) return;
@@ -78,6 +81,26 @@ __global__ __launch_bounds__(256) void ernie_mhc_stream_mean_kernel(MHCStreamMea
     for (int j = 0; j < A.mult; ++j)
         s += bf2f(A.x[row + (long long)(j * A.H + col) * A.xs]);
     A.out[(long long)m * A.outp + (long long)col * A.outs] = f2bf(s * (1.0f / (float)A.mult));
+}
+
+/* The plain entries, and the chained ones (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a thread that returns early still
+ * reaches the add exactly once. */
+__global__ __launch_bounds__(256) void ernie_mhc_stream_mean_vec_kernel(MHCStreamMeanArgs A) {
+    mhc_stream_mean_vec_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_mhc_stream_mean_vec(MHCStreamMeanArgs A) {
+    r4d_chain_wait();
+    mhc_stream_mean_vec_body(A);
+    r4d_chain_done();
+}
+__global__ __launch_bounds__(256) void ernie_mhc_stream_mean_kernel(MHCStreamMeanArgs A) {
+    mhc_stream_mean_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_mhc_stream_mean(MHCStreamMeanArgs A) {
+    r4d_chain_wait();
+    mhc_stream_mean_body(A);
+    r4d_chain_done();
 }
 
 /* ============================================================ op 2: ernie_hca_dspark_attn */
@@ -119,7 +142,9 @@ __device__ __forceinline__ int dspark_find_seq(const HcaDsparkArgs& A, int m) {
  * reads that word first and returns without a store when it refuses. The violation is also raised into the event log (the DSpark log of the library's device state) the host takes (r4d_ernie_dspark_take_error), since an
  * asynchronous launch cannot return one. Bit 1 sink, 2 cu_seqlens, 4 seqused, 8 page index, 16 block index past the table. */
 
-__global__ __launch_bounds__(256) void ernie_hca_dspark_validate_kernel(HcaDsparkArgs A) {
+/* The body of either form: no thread returns before the barrier below (the loop bounds are the
+ * block's own tid), so every block reaches r4d_chain_done exactly once (r4d_chain.h). */
+__device__ __forceinline__ void dspark_validate_body(HcaDsparkArgs A) {
     __shared__ int sh_flag[256];
     const int tid = (int)threadIdx.x;
     int flag = 0;
@@ -156,14 +181,28 @@ __global__ __launch_bounds__(256) void ernie_hca_dspark_validate_kernel(HcaDspar
     }
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks where chaining is
+ * on: the validator is one of the op's launches, and the attention reads the word it writes. */
+__global__ __launch_bounds__(256) void ernie_hca_dspark_validate_kernel(HcaDsparkArgs A) {
+    dspark_validate_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_hca_dspark_validate(HcaDsparkArgs A) {
+    r4d_chain_wait();
+    dspark_validate_body(A);
+    r4d_chain_done();
+}
+
 __device__ __forceinline__ bool dspark_refused(const HcaDsparkArgs& A) {
     if (!A.check) return false;
     return r4d_verdict::gate_refused_block(A.vc);   /* one decision for the block (every thread reaches it: the early returns before it depend on blockIdx only) */
 }
 
-/* D == 512: cooperative 8-wave/head split-KV, wave 0 merges and writes. */
+/* D == 512: cooperative 8-wave/head split-KV, wave 0 merges and writes.
+ * The body of either form: the early returns (a block past the grid's heads or rows, a refused
+ * launch) are block-uniform, and the single __syncthreads below is reached by every thread of a live
+ * block, so no thread can return between the barrier and the completion (r4d_chain.h). */
 template <bool Vec>
-__global__ __launch_bounds__(256) void ernie_hca_dspark_attn_d512_kernel(HcaDsparkArgs A) {
+__device__ __forceinline__ void hca_dspark_d512_body(HcaDsparkArgs A) {
     __shared__ float sh_mx[8];
     __shared__ float sh_den[8];
     __shared__ float sh_acc[8][512];
@@ -307,8 +346,23 @@ __global__ __launch_bounds__(256) void ernie_hca_dspark_attn_d512_kernel(HcaDspa
     }
 }
 
-/* General path: arbitrary D in 1..4096, all 256 threads cooperate on each key via wave+LDS dot reduction. */
-__global__ __launch_bounds__(256) void ernie_hca_dspark_attn_gen_kernel(HcaDsparkArgs A) {
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode heights. */
+template <bool Vec>
+__global__ __launch_bounds__(256) void ernie_hca_dspark_attn_d512_kernel(HcaDsparkArgs A) {
+    hca_dspark_d512_body<Vec>(A);
+}
+template <bool Vec>
+__global__ __launch_bounds__(256) void r4dchain_ernie_hca_dspark_attn_d512(HcaDsparkArgs A) {
+    r4d_chain_wait();
+    hca_dspark_d512_body<Vec>(A);
+    r4d_chain_done();
+}
+
+/* General path: arbitrary D in 1..4096, all 256 threads cooperate on each key via wave+LDS dot reduction.
+ * The body of either form: the early returns are block-uniform (blockIdx, the gate word) and the two
+ * barriers inside the key loop are reached by every thread of a live block (the loop is uniform in t),
+ * so no thread can return between a barrier and the completion. */
+__device__ __forceinline__ void hca_dspark_gen_body(HcaDsparkArgs A) {
     __shared__ float sh_wave[8];
     __shared__ float sh_sc;
 
@@ -384,6 +438,16 @@ __global__ __launch_bounds__(256) void ernie_hca_dspark_attn_gen_kernel(HcaDspar
     }
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h). */
+__global__ __launch_bounds__(256) void ernie_hca_dspark_attn_gen_kernel(HcaDsparkArgs A) {
+    hca_dspark_gen_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_hca_dspark_attn_gen(HcaDsparkArgs A) {
+    r4d_chain_wait();
+    hca_dspark_gen_body(A);
+    r4d_chain_done();
+}
+
 /* R4D_DSPARK_VALIDATE: bit 1 host scan of the metadata operands (host builds only), bit 2 validator kernel. See r4d_rad_ernie_hca_dspark_attn. Where a launch
  * completes before it returns (R4D_SYNC_LAUNCH, the emulator) the variable is read at every call so a test can toggle it; a card build reads it once. */
 static inline int dspark_validate_bits() {
@@ -424,13 +488,24 @@ int r4d_rad_ernie_mhc_stream_mean(const RadArgs* a, RadStream stream) {
     P.outp = out.stride[0]; P.outs = out.stride[1];
     P.M = (int)M; P.H = (int)H; P.mult = (int)mult;
 
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_mhc_stream_mean_bf16 is in
+     * kChained behind its group (r4d_chain_groups.h), so where chaining is on the engine
+     * resolves this launch with `chain`
+     * 1. Above the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::FLAT);
     if (mult == 4 && (H & 7) == 0 && P.xs == 1 && P.outs == 1 &&
         ((((uintptr_t)P.x | (uintptr_t)P.out) & 15u) == 0u) && (P.xp & 7) == 0 && (P.outp & 7) == 0) {
         const dim3 grid((unsigned)((H / 8 + 255) / 256), (unsigned)M);
-        R4D_KLAUNCH(R4D_KNAME(ernie_mhc_stream_mean_vec_kernel), grid, dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_stream_mean_vec), grid, dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_mhc_stream_mean_vec_kernel), grid, dim3(256), (hipStream_t)stream, P);
     } else {
         const dim3 grid((unsigned)((H + 255) / 256), (unsigned)M);
-        R4D_KLAUNCH(R4D_KNAME(ernie_mhc_stream_mean_kernel), grid, dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_stream_mean), grid, dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_mhc_stream_mean_kernel), grid, dim3(256), (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -519,9 +594,19 @@ int r4d_rad_ernie_hca_dspark_attn(const RadArgs* a, RadStream stream) {
         if (!vl.ok) return RAD_E_DEVICE;
         P.vc = vl.vc;
     }
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_hca_dspark_attn_bf16 is in
+     * kChained behind its group (r4d_chain_groups.h) on the condition that every launch of the
+     * op carries a record, so the
+     * validator takes one too where it runs; the attention entry is the D == 512 or the general one,
+     * and both have a chained form, so the row's answer does not depend on the variant. Above
+     * the family's row limit (r4d_chain.h) every launch stays plain. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::ROWBLOCKS);
     if (P.check) {
         r4d_verdict::stats().validator_launches.fetch_add(1, std::memory_order_relaxed);
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_validate_kernel), dim3(1), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_dspark_validate), dim3(1), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_validate_kernel), dim3(1), dim3(256), (hipStream_t)stream, P);
     }
 
     const dim3 grid((unsigned)H, (unsigned)M);
@@ -530,12 +615,15 @@ int r4d_rad_ernie_hca_dspark_attn(const RadArgs* a, RadStream stream) {
                           ((((uintptr_t)P.q | (uintptr_t)P.kv | (uintptr_t)P.out) & 15u) == 0u) &&
                           (P.qp & 7) == 0 && (P.kvp0 & 7) == 0 && (P.kvp2 & 7) == 0 && (P.outp & 7) == 0);
         if (vec) {
-            R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_attn_d512_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
+            if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_dspark_attn_d512<true>), grid, dim3(256), (hipStream_t)stream, P);
+            else    R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_attn_d512_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
         } else {
-            R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_attn_d512_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
+            if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_dspark_attn_d512<false>), grid, dim3(256), (hipStream_t)stream, P);
+            else    R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_attn_d512_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
         }
     } else {
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_attn_gen_kernel), grid, dim3(256), (hipStream_t)stream, P);
+        if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_dspark_attn_gen), grid, dim3(256), (hipStream_t)stream, P);
+        else    R4D_KLAUNCH(R4D_KNAME(ernie_hca_dspark_attn_gen_kernel), grid, dim3(256), (hipStream_t)stream, P);
     }
     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
 #ifdef R4D_SYNC_LAUNCH

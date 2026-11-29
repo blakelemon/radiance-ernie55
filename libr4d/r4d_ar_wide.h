@@ -7,12 +7,14 @@
 // r4d_ar_seq.h, so seq_ctrs is 2 * R4D_AR_WIDE_MAX_BLOCKS words. The constants sizing the shared
 // flag/seq/scratch set are defined only here so they cannot drift apart.
 //
-// The 2-rank pair is not here: it has its own flag layout (one word per block, no ws stride), an
-// acquire-on-load spin and its own block ceiling.
+// The 2-rank pair's transport is not here: it has an acquire-on-load spin and its own block
+// ceiling. Its flag/check/wake allocation layout is nevertheless defined here because build()
+// allocates one shared layout for every world.
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include "r4d_ar_seq.h"
@@ -23,6 +25,79 @@
 #define R4D_AR_NB_DESIGN 16
 #define R4D_AR_WIDE_MAX_PEERS 7
 
+/* The chained two-shot's size gate (r4d_ar_entry.hip's ar_chain): a decode-sized message only,
+ * 64 rows of an 8192-wide residual (1 MiB of bf16). Above it the plain launch, so a prefill chunk
+ * never holds a block in the chain wait behind a long predecessor. */
+constexpr long long kR4dArChainMaxElems = 64LL * 8192LL;
+/* A decode-sized message, and never an empty one. ar_setup rejects numel <= 0 before any launch
+ * (r4d_ar_entry.hip), but the predicate is the gate's whole contract and the host test calls it
+ * directly, so it states both halves. */
+inline bool r4d_ar_chain_elems_ok(long long numel) {
+  return numel > 0 && numel <= kR4dArChainMaxElems;
+}
+/* The launch's decision (r4d_ar_entry.hip's ar_chain): the row's `chain` parameter and the size
+ * gate, in one place so the entry and the host test cannot disagree. */
+inline bool r4d_ar_chain_ok(long long chain, long long numel) {
+  return chain != 0 && r4d_ar_chain_elems_ok(numel);
+}
+
+// R4D_AR8_PEER_ORDER's values; r4d_ar_entry.hip parses the environment into them.
+enum { R4D_AR8_PEER_RANK = 0, R4D_AR8_PEER_NEAR = 1 };
+
+// The one definition of the allocation made by r4d_ar_entry.hip's build(). At world 2 the flags
+// are one word per block; at every wide world they are one word per (block, source rank). The next
+// 2*maxb words are the two push-check slots: the world-2 kernels use them (r4d_ar_seq.h), while
+// the wide allocation reserves but does not use them. A 64-byte (16-word) tail follows. Its first
+// word is the wake word: word 3*maxb at world 2 (r4d_ar_link_wake), or the first word after the
+// reserved check area at a wide world (r4d_ar_wide_wake). maxb is the allocation's block capacity,
+// not the launch's block count.
+constexpr unsigned r4d_ar_flag_words(int world, unsigned maxb) {
+  return maxb * (unsigned)(world == 2 ? 1 : world);
+}
+constexpr unsigned r4d_ar_check_words(int world, unsigned maxb) {
+  (void)world;  // reserved for every world; read only by the world-2 push check
+  return 2u * maxb;
+}
+constexpr unsigned r4d_ar_wake_word(int world, unsigned maxb) {
+  return r4d_ar_flag_words(world, maxb) + r4d_ar_check_words(world, maxb);
+}
+constexpr unsigned r4d_ar_flags_total_words(int world, unsigned maxb) {
+  return r4d_ar_wake_word(world, maxb) + 16u;  // kWakeBytes / sizeof(unsigned int)
+}
+template <int WS>
+__host__ __device__ constexpr unsigned r4d_ar_wide_wake_word() {
+  return r4d_ar_wake_word(WS, R4D_AR_WIDE_MAX_BLOCKS);
+}
+constexpr bool r4d_ar_wide_layout_ok(int world, unsigned maxb) {
+  const unsigned used = r4d_ar_flag_words(world, maxb) + r4d_ar_check_words(world, maxb);
+  const unsigned wake = r4d_ar_wake_word(world, maxb);
+  // wake is one past the last flag/check word, hence strictly past every one of them.
+  return wake > r4d_ar_flag_words(world, maxb) && wake == used &&
+         r4d_ar_flags_total_words(world, maxb) == wake + 16u;
+}
+constexpr bool r4d_ar_wide_layout_ok_all() {
+  for (int world = 2; world <= 8; ++world)
+    if (!r4d_ar_wide_layout_ok(world, world == 2 ? 512u : R4D_AR_WIDE_MAX_BLOCKS))
+      return false;
+  return true;
+}
+
+// The option-carrying eight-rank entry, defined in r4d_ar_twoshot_Nrank_exact.hip. Both that
+// translation unit and r4d_ar_entry.hip include this header, so the 36-argument signature and the
+// R4D_AR8_PEER_* values cannot drift apart. `chain` selects the chained form (r4d_chain.h) at a
+// decode-sized message; the entry passes ar_chain(a, numel), so it is 0 above the size gate.
+void r4d_ar_twoshot_8rank_exact_opt(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                    long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                                    long peer_scratch6, long peer_flags0, long peer_flags1,
+                                    long peer_flags2, long peer_flags3, long peer_flags4,
+                                    long peer_flags5, long peer_flags6, long my_scratch,
+                                    long my_flags, long seq_ctrs, long slot_stride16, long inp,
+                                    long out, long n_elem, long dtype, long rank, long stream,
+                                    long nblocks, long nthreads, long drain, long acq, long pub,
+                                    const int* shard_weights, long pieces, long timeline,
+                                    long form, int wake, int peer_order, unsigned maxb,
+                                    long chain);
+
 // Ascending peer rank throughout; rank[] maps a spin lane to its global source rank. The
 // scratch word type is the one per-family difference (int4 exact wire, char ti8 wire).
 template <typename S, int NPEERS>
@@ -32,6 +107,37 @@ struct R4DArWidePeers {
   int rank[NPEERS];
 };
 
+// Phase-1's peer-array index, shared by the device kernel and the emulator's direct unit test.
+// near_first is the eight-rank option: own socket ascending, then the other socket ascending.
+// Otherwise lockstep is ascending and ring/split rotate from rank+1, exactly as before the option.
+__host__ __device__ constexpr int r4d_ar_wide_peer_at(int rank, int i, int ws, int form,
+                                                       bool near_first) {
+  if (near_first && ws == 8) {
+    const int half = ws / 2;
+    int owner;
+    if (i < half - 1) {
+      owner = half * (rank / half) + i;
+      if (owner >= rank) ++owner;
+    } else {
+      owner = half * (1 - rank / half) + (i - (half - 1));
+    }
+    return owner < rank ? owner : owner - 1;
+  }
+  return form == R4D_AR8_FORM_LOCKSTEP ? i : (i + rank) % (ws - 1);
+}
+
+// Pure environment-value parsers, callable by the host test without linking the device entry.
+// Empty is unset for both switches, as for R4D_AR8_CODED. The wake takes only "1": "0" and an empty
+// value are off, silently, and any other non-empty value is off with a one-time warning the entry
+// prints, as the peer order does. An empty R4D_AR8_PEER_ORDER silently keeps the default.
+inline bool r4d_ar8_wake_parse(const char* e) {
+  return e && std::strcmp(e, "1") == 0;
+}
+inline int r4d_ar8_peer_order_parse(const char* e) {
+  if (!e || !*e) return R4D_AR8_PEER_RANK;
+  return std::strcmp(e, "near") == 0 ? R4D_AR8_PEER_NEAR : R4D_AR8_PEER_RANK;
+}
+
 __device__ __forceinline__ void r4d_ar_store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
@@ -40,6 +146,35 @@ __device__ __forceinline__ void r4d_ar_store_sys_rlx(unsigned int* p, unsigned i
 }
 __device__ __forceinline__ unsigned int r4d_ar_load_sys_rlx(const unsigned int* p) {
   return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+/* Whether a wide launch may wake its peers (r4d_ar_wide_wake), a pure host predicate so the host
+ * test can reach it without a device. The device wake store is the fixed word
+ * r4d_ar_wide_wake_word<WS>(), which is only the instance's wake word when build() allocated the
+ * flag area with maxb == R4D_AR_WIDE_MAX_BLOCKS (r4d_ar_entry.hip's build): a flag area built for a
+ * different capacity puts that word inside another block's flags or past the allocation, so the
+ * launch runs without the wake instead. The chained form waits for the whole previous launch to
+ * land first, which already touches every peer, so it has no idle path to wake. The eight-rank two-
+ * shot is the only caller (the wake option is eight-rank only). */
+inline bool r4d_ar_wake_allowed(int world, unsigned maxb, bool chain, bool wake) {
+  return wake && !chain && world == 8 && maxb == R4D_AR_WIDE_MAX_BLOCKS;
+}
+
+// The wake of a wide instance (R4D_AR8_WAKE): after the chain gate and before the first push or
+// wait, a block's first lane stores its own number into every peer's wake word, relaxed at system
+// scope. Nothing reads the word and no handshake waits on it. The path between two cards idles
+// when nothing crosses it, and a store into the peer's memory more than ~20 us after the last one
+// becomes visible there ~4 us late (r4d_ar_link_wake, r4d_ar_seq.h). Every block goes on to the
+// first handshake; its thread-0 release/fenced flag publish is sequenced after the wake. On real
+// PCIe the emulator cannot show the data-push/flag-publish drain race, wake-store contention, or
+// relaxed-store sinking; the first point is covered by that release, the others need real GPUs.
+template <int WS, typename S, int NPEERS>
+__device__ __forceinline__ void r4d_ar_wide_wake(const R4DArWidePeers<S, NPEERS>& peers) {
+  if (threadIdx.x != 0) return;
+  const unsigned int v = blockIdx.x;
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    r4d_ar_store_sys_rlx(peers.flags[p] + r4d_ar_wide_wake_word<WS>(), v);
 }
 __device__ __forceinline__ float r4d_ar_to_f(const float& x) { return x; }
 __device__ __forceinline__ float r4d_ar_to_f(const __half& x) { return __half2float(x); }

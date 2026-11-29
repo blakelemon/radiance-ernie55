@@ -3,13 +3,16 @@
  * Written cleanly from ERNIE 5.5 Flash equations and libref/ref_ernie_attn.cpp + libref/ref_dsa.cpp.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <algorithm>
 #include <cstddef>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 #include "r4d_common.h"
 #include "r4d_ernie_common.h"
 #include "r4d_ernie_verdict.h"
+#include "r4d_chain.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_fwht.h"
 #include "r4d_plugin.h"
@@ -22,7 +25,12 @@ using namespace r4d_ernie;
 /* libref refuses ernie_idx_query for a position below 0 and ernie_idx_key for a position below 0 or a slot outside [-1, slots) (ref_ernie_attn.cpp:494, :544) before its
  * first store. A card launch cannot: the kernel of such a row returns before its first store (the row is left as it was) and one lane raises an event into this log,
  * which r4d_ernie_mla_take_error() hands to the host (rad_kernel_poll_error ORs it with the other ERNIE logs). Bit 1: a slot outside [-1, slots); bit 2: a negative
- * position. Emulator test: tests/r4d_emu/test_ernie_hca_state.cpp (idx_pos_suite), in the card form. */
+ * position. Bit 4: an ernie_latent_pack need entry outside this rank's segment rules (below -1, at or past pages*block_size, or a non-pad slot this rank does not own:
+ * s % world != rank) -- the row is left as it was (no byte of send row k is written) and the other rows are still packed, so detection is after the fact.
+ * Bit 8: an ernie_latent_need launch whose slot list libref would refuse (a slot below -1), or that names more distinct pages than its bound
+ * Dmax, or whose per-owner count passes cap -- the whole launch stores nothing (need and sl2 keep what they held) and the verdict is raised.
+ * The decision depends only on the slot list, which is identical on every rank, so all ranks refuse together.
+ * Emulator tests: tests/r4d_emu/test_ernie_hca_state.cpp (idx_pos_suite) and tests/r4d_emu/test_ernie_latent_split.cpp (need cases), in the card form. */
 
 static constexpr float kLog2E = 1.44269504088896340736f;
 static constexpr double kTwoPi = 6.283185307179586476925286766559;
@@ -177,7 +185,7 @@ static_assert(sizeof(IdxQueryFast128Args) <= 512, "IdxQueryFast128Args exceeds 5
  * - 1 wave = 32 lanes × 4 floats = 128 floats in registers.
  * - NeoX leading-64 RoPE via r4d_xor_lane<8>, FWHT via r4d_fwht_wave<128>, hardware v_cvt_pk_fp8_f32.
  * - Zero barriers inside the per-head transform! */
-__global__ void ernie_idx_query_fast128_kernel(IdxQueryFast128Args A) {
+__device__ __forceinline__ void idx_query_fast128_body(IdxQueryFast128Args A) {
     __shared__ float c_sh[32];
     __shared__ float s_sh[32];
     const int tid = (int)threadIdx.x;
@@ -256,7 +264,19 @@ __global__ void ernie_idx_query_fast128_kernel(IdxQueryFast128Args A) {
     }
 }
 
-__global__ void ernie_idx_query_kernel(IdxQueryArgs A) {
+/* The bodies of the indexer query's two forms, __device__ functions because each returns early (a row
+ * past M, a negative position); every block has to reach r4d_chain_done exactly once (r4d_chain.h),
+ * so the chained entries bracket the call rather than the body bracketing itself. */
+__global__ void ernie_idx_query_fast128_kernel(IdxQueryFast128Args A) {
+    idx_query_fast128_body(A);
+}
+__global__ void r4dchain_ernie_idx_query_fast128(IdxQueryFast128Args A) {
+    r4d_chain_wait();
+    idx_query_fast128_body(A);
+    r4d_chain_done();
+}
+
+__device__ __forceinline__ void idx_query_body(IdxQueryArgs A) {
     __shared__ double v[256];
     const int h = (int)blockIdx.x, m = (int)blockIdx.y, tid = (int)threadIdx.x;
     if (h >= A.H || m >= A.M) return;
@@ -267,6 +287,15 @@ __global__ void ernie_idx_query_kernel(IdxQueryArgs A) {
     uint8_t* dst = A.qf + (long long)m * A.qfp + (long long)(h * A.D) * A.qfs;
     float* sc_dst = A.qs + (long long)m * A.qsp + (long long)h * A.qss;
     idx_transform_and_quant(v, A.D, A.R, p, A.tab, A.bf16_table, A.qfloor, A.qmax, dst, A.qfs, sc_dst);
+}
+
+__global__ void ernie_idx_query_kernel(IdxQueryArgs A) {
+    idx_query_body(A);
+}
+__global__ void r4dchain_ernie_idx_query(IdxQueryArgs A) {
+    r4d_chain_wait();
+    idx_query_body(A);
+    r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ ernie_idx_key */
@@ -395,12 +424,15 @@ __device__ __forceinline__ void idx_key_fast128_one_row(const IdxKeyFast128Args&
     }
 }
 
-__global__ void ernie_idx_key_fast128_seq_kernel(IdxKeyFast128Args A) {
+/* The bodies of the indexer key's four forms, __device__ functions because a row returns early (a
+ * dropped or refused slot); every block has to reach r4d_chain_done exactly once (r4d_chain.h), so
+ * the chained entries bracket the call rather than the body bracketing itself. */
+__device__ __forceinline__ void idx_key_fast128_seq_body(IdxKeyFast128Args A) {
     const int lane = (int)(threadIdx.x & 31);
     for (int m = 0; m < A.M; ++m) idx_key_fast128_one_row(A, m, lane);
 }
 
-__global__ void ernie_idx_key_fast128_par_kernel(IdxKeyFast128Args A) {
+__device__ __forceinline__ void idx_key_fast128_par_body(IdxKeyFast128Args A) {
     const int lane = (int)(threadIdx.x & 31);
     const int m = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
     if (m < A.M) idx_key_fast128_one_row(A, m, lane);
@@ -447,15 +479,48 @@ __device__ void idx_key_one_row(const IdxKeyArgs& A, int m, double* v) {
     __syncthreads();
 }
 
-__global__ void ernie_idx_key_seq_kernel(IdxKeyArgs A) {
+__device__ __forceinline__ void idx_key_seq_body(IdxKeyArgs A) {
     __shared__ double v[256];
     for (int m = 0; m < A.M; ++m) idx_key_one_row(A, m, v);
 }
 
-__global__ void ernie_idx_key_par_kernel(IdxKeyArgs A) {
+__device__ __forceinline__ void idx_key_par_body(IdxKeyArgs A) {
     __shared__ double v[256];
     const int m = (int)blockIdx.x;
     if (m < A.M) idx_key_one_row(A, m, v);
+}
+
+__global__ void ernie_idx_key_fast128_seq_kernel(IdxKeyFast128Args A) {
+    idx_key_fast128_seq_body(A);
+}
+__global__ void r4dchain_ernie_idx_key_fast128_seq(IdxKeyFast128Args A) {
+    r4d_chain_wait();
+    idx_key_fast128_seq_body(A);
+    r4d_chain_done();
+}
+__global__ void ernie_idx_key_fast128_par_kernel(IdxKeyFast128Args A) {
+    idx_key_fast128_par_body(A);
+}
+__global__ void r4dchain_ernie_idx_key_fast128_par(IdxKeyFast128Args A) {
+    r4d_chain_wait();
+    idx_key_fast128_par_body(A);
+    r4d_chain_done();
+}
+__global__ void ernie_idx_key_seq_kernel(IdxKeyArgs A) {
+    idx_key_seq_body(A);
+}
+__global__ void r4dchain_ernie_idx_key_seq(IdxKeyArgs A) {
+    r4d_chain_wait();
+    idx_key_seq_body(A);
+    r4d_chain_done();
+}
+__global__ void ernie_idx_key_par_kernel(IdxKeyArgs A) {
+    idx_key_par_body(A);
+}
+__global__ void r4dchain_ernie_idx_key_par(IdxKeyArgs A) {
+    r4d_chain_wait();
+    idx_key_par_body(A);
+    r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ ernie_idx_logits */
@@ -481,8 +546,13 @@ static_assert(sizeof(IdxLogitsArgs) <= 512, "IdxLogitsArgs exceeds 512B AQL limi
 /* WMMA FP8 indexer logits kernel for D == 128, qfs == 1:
  * 4 waves (128 threads) per block cover 64 heads per pass across K_KEYS = 16 * K_TILES keys.
  * Uses v_wmma_f32_16x16x16_fp8_fp8_w32_gfx12 (emulated bit-for-bit in r4d_emu). */
+/* The body of either form: the two early returns (a block past the rows, a block whose first key is
+ * at or past the row's end) are block-uniform -- both depend on blockIdx only -- and every thread of a
+ * live block reaches each __syncthreads below, so no thread can return between a barrier and the
+ * completion (r4d_chain.h). The score plane, the cache rows, the block table and the weights are all
+ * read after the wait. */
 template <int K_TILES>
-__global__ void ernie_idx_logits_wmma128_kernel(IdxLogitsArgs A) {
+__device__ __forceinline__ void idx_logits_wmma128_body(IdxLogitsArgs A) {
     constexpr int K_KEYS = 16 * K_TILES;
     __shared__ __align__(16) uint8_t qa[64 * 136];
     __shared__ __align__(16) uint8_t kb[K_KEYS * 136];
@@ -600,9 +670,24 @@ __global__ void ernie_idx_logits_wmma128_kernel(IdxLogitsArgs A) {
         }
     }
 }
+
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode heights
+ * (the two-tile form at up to R4D_MLA_IDXL_SMALL_MAX rows, the four-tile one above it). */
+template <int K_TILES>
+__global__ void ernie_idx_logits_wmma128_kernel(IdxLogitsArgs A) {
+    idx_logits_wmma128_body<K_TILES>(A);
+}
+template <int K_TILES>
+__global__ void r4dchain_ernie_idx_logits_wmma128(IdxLogitsArgs A) {
+    r4d_chain_wait();
+    idx_logits_wmma128_body<K_TILES>(A);
+    r4d_chain_done();
+}
 #endif
 
-__global__ void ernie_idx_logits_kernel(IdxLogitsArgs A) {
+/* The fallback, the body of either form: the early returns are wave-uniform (the wave's output column)
+ * and there is no barrier in the body, so no wave can return between a barrier and the completion. */
+__device__ __forceinline__ void idx_logits_body(IdxLogitsArgs A) {
     /* Fallback: 128 threads = 4 waves; each wave computes 1 output score (m, j) with fast E4M3 decode. */
     const int lane = (int)(threadIdx.x & 31), wave = (int)(threadIdx.x >> 5);
     const int jo = (int)blockIdx.x * 4 + wave;   /* output column */
@@ -646,6 +731,16 @@ __global__ void ernie_idx_logits_kernel(IdxLogitsArgs A) {
         }
     }
     if (lane == 0) A.out[(long long)m * A.outp + (long long)jo * A.outs] = result;
+}
+
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode heights. */
+__global__ void ernie_idx_logits_kernel(IdxLogitsArgs A) {
+    idx_logits_body(A);
+}
+__global__ void r4dchain_ernie_idx_logits(IdxLogitsArgs A) {
+    r4d_chain_wait();
+    idx_logits_body(A);
+    r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ ernie_dsa_select */
@@ -711,7 +806,11 @@ __device__ __forceinline__ void dsa_window_tail(const DsaSelectArgs& A, int m, i
     }
 }
 
-__global__ void ernie_dsa_select_kernel(DsaSelectArgs A) {
+/* The single-block select, the body of either form. Every early return is block-uniform (a block past
+ * the rows, a row libref refuses, a row whose score range is past the plane, a row with a non-finite
+ * score where validation is on) and each sits before every barrier of its path or after the last one,
+ * so no thread can return between a barrier and the completion (r4d_chain.h). */
+__device__ __forceinline__ void dsa_select_body(DsaSelectArgs A) {
     /* 1 block of 256 threads per row m. Parallel prefix-sum compaction for n_cand<=topk, tie-break & window append. */
     __shared__ int ismem[8];
     __shared__ uint32_t hist[256];
@@ -901,6 +1000,15 @@ __global__ void ernie_dsa_select_kernel(DsaSelectArgs A) {
     dsa_window_tail(A, m, r, seq, kept, ismem);
 }
 
+__global__ void ernie_dsa_select_kernel(DsaSelectArgs A) {
+    dsa_select_body(A);
+}
+__global__ void r4dchain_ernie_dsa_select(DsaSelectArgs A) {
+    r4d_chain_wait();
+    dsa_select_body(A);
+    r4d_chain_done();
+}
+
 /* ------------------------------------------------------------------ ernie_dsa_select, multi-block form
  * The same selection as ernie_dsa_select_kernel (candidates, order, tie-break, window tail, padding: bit for bit), split over `nb` blocks per row so that a decode row is not
  * one block of one compute unit. Launch sequence (grid (nb, M); a block past the row's candidate end returns at once):
@@ -978,7 +1086,12 @@ __device__ void dsa_sel_derive(const DsaSelectArgs& A, int m, int upto, int* ism
     }
 }
 
-__global__ void ernie_dsa_sel_init_kernel(DsaSelectArgs A) {
+/* The multi-block select's five kernels, each the body of either form. Every early return in them is
+ * block-uniform (a block past the grid's rows, a row libref refuses, a block past the row's candidate
+ * end, a row whose candidates fit) and each sits either before every barrier of its kernel or after
+ * the last one, so no thread can return between a barrier and the completion; the chained entry
+ * brackets the call, so every block adds exactly once (r4d_chain.h). */
+__device__ __forceinline__ void dsa_sel_init_body(DsaSelectArgs A) {
     const int m = (int)blockIdx.x;
     if (m >= A.M) return;
     int seq, end, r;
@@ -990,7 +1103,16 @@ __global__ void ernie_dsa_sel_init_kernel(DsaSelectArgs A) {
     for (int i = (int)threadIdx.x; i < kDselBins + 2 * A.nb; i += 256) *dsa_scr(A, m, i) = 0;
 }
 
-__global__ void ernie_dsa_sel_pass_kernel(DsaSelectArgs A) {
+__global__ void ernie_dsa_sel_init_kernel(DsaSelectArgs A) {
+    dsa_sel_init_body(A);
+}
+__global__ void r4dchain_ernie_dsa_sel_init(DsaSelectArgs A) {
+    r4d_chain_wait();
+    dsa_sel_init_body(A);
+    r4d_chain_done();
+}
+
+__device__ __forceinline__ void dsa_sel_pass_body(DsaSelectArgs A) {
     __shared__ int ismem[8];
     __shared__ uint32_t hist[256];
     const int b = (int)blockIdx.x, m = (int)blockIdx.y, tid = (int)threadIdx.x;
@@ -1024,7 +1146,16 @@ __global__ void ernie_dsa_sel_pass_kernel(DsaSelectArgs A) {
     if (hist[tid]) atomicAdd((unsigned*)dsa_scr(A, m, A.pass * 256 + tid), hist[tid]);
 }
 
-__global__ void ernie_dsa_sel_count_kernel(DsaSelectArgs A) {
+__global__ void ernie_dsa_sel_pass_kernel(DsaSelectArgs A) {
+    dsa_sel_pass_body(A);
+}
+__global__ void r4dchain_ernie_dsa_sel_pass(DsaSelectArgs A) {
+    r4d_chain_wait();
+    dsa_sel_pass_body(A);
+    r4d_chain_done();
+}
+
+__device__ __forceinline__ void dsa_sel_count_body(DsaSelectArgs A) {
     __shared__ int ismem[8];
     const int b = (int)blockIdx.x, m = (int)blockIdx.y, tid = (int)threadIdx.x;
     if (m >= A.M) return;
@@ -1052,7 +1183,16 @@ __global__ void ernie_dsa_sel_count_kernel(DsaSelectArgs A) {
     if (tid == 0) { *dsa_scr(A, m, kDselBins + b) = gt; *dsa_scr(A, m, kDselBins + A.nb + b) = eq; }
 }
 
-__global__ void ernie_dsa_sel_gather_kernel(DsaSelectArgs A) {
+__global__ void ernie_dsa_sel_count_kernel(DsaSelectArgs A) {
+    dsa_sel_count_body(A);
+}
+__global__ void r4dchain_ernie_dsa_sel_count(DsaSelectArgs A) {
+    r4d_chain_wait();
+    dsa_sel_count_body(A);
+    r4d_chain_done();
+}
+
+__device__ __forceinline__ void dsa_sel_gather_body(DsaSelectArgs A) {
     __shared__ int ismem[16];
     const int b = (int)blockIdx.x, m = (int)blockIdx.y, tid = (int)threadIdx.x;
     const int lane = tid & 31, wave = tid >> 5;
@@ -1102,7 +1242,16 @@ __global__ void ernie_dsa_sel_gather_kernel(DsaSelectArgs A) {
     }
 }
 
-__global__ void ernie_dsa_sel_final_kernel(DsaSelectArgs A) {
+__global__ void ernie_dsa_sel_gather_kernel(DsaSelectArgs A) {
+    dsa_sel_gather_body(A);
+}
+__global__ void r4dchain_ernie_dsa_sel_gather(DsaSelectArgs A) {
+    r4d_chain_wait();
+    dsa_sel_gather_body(A);
+    r4d_chain_done();
+}
+
+__device__ __forceinline__ void dsa_sel_final_body(DsaSelectArgs A) {
     __shared__ int ismem[8];
     __shared__ uint32_t top_keys[2048];
     __shared__ int32_t  top_ids[2048];
@@ -1165,6 +1314,15 @@ __global__ void ernie_dsa_sel_final_kernel(DsaSelectArgs A) {
     }
     __syncthreads();
     dsa_window_tail(A, m, r, seq, kept, ismem);
+}
+
+__global__ void ernie_dsa_sel_final_kernel(DsaSelectArgs A) {
+    dsa_sel_final_body(A);
+}
+__global__ void r4dchain_ernie_dsa_sel_final(DsaSelectArgs A) {
+    r4d_chain_wait();
+    dsa_sel_final_body(A);
+    r4d_chain_done();
 }
 
 
@@ -1488,7 +1646,7 @@ static_assert(sizeof(MlaProjArgs) <= 512, "MlaProjArgs exceeds 512B AQL limit");
 /* Multi-row tiled absorb: adjacent threads own adjacent `col` (100% coalesced weight reads!),
  * reusing every weight element across R tokens (x is uniform across the block). */
 template <int R>
-__global__ void ernie_mla_project_absorb_rows(MlaProjArgs A) {
+__device__ __forceinline__ void mla_project_absorb_rows_body(MlaProjArgs A) {
     const int col = (int)blockIdx.x * 128 + (int)threadIdx.x;
     const int h = (int)blockIdx.y;
     const int r0 = (int)blockIdx.z * R;
@@ -1520,7 +1678,7 @@ __global__ void ernie_mla_project_absorb_rows(MlaProjArgs A) {
 /* Multi-row tiled expand: 4 waves (128 threads) per block, 1 wave computes 1 output col across R tokens.
  * Uses coalesced uint4 (8 BF16s) loads when L % 256 == 0 and aligned, else coalesced scalar loop. */
 template <int R>
-__global__ void ernie_mla_project_expand_rows(MlaProjArgs A) {
+__device__ __forceinline__ void mla_project_expand_rows_body(MlaProjArgs A) {
     const int lane = (int)(threadIdx.x & 31);
     const int col = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
     const int h = (int)blockIdx.y;
@@ -1581,7 +1739,32 @@ __global__ void ernie_mla_project_expand_rows(MlaProjArgs A) {
         A.y[(long long)(r0 + lane) * A.yp + (long long)(h * A.vd + col)] = f2bf(mine);
 }
 
-__global__ void ernie_mla_project_kernel(MlaProjArgs A) {
+/* The bodies of the three forms, __device__ functions because each returns early (a column or row
+ * past the shape); every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the
+ * chained entries bracket the call rather than the body bracketing itself. The plain entries are the
+ * code this file has always emitted. */
+template <int R>
+__global__ void ernie_mla_project_absorb_rows(MlaProjArgs A) {
+    mla_project_absorb_rows_body<R>(A);
+}
+template <int R>
+__global__ void r4dchain_ernie_mla_project_absorb_rows(MlaProjArgs A) {
+    r4d_chain_wait();
+    mla_project_absorb_rows_body<R>(A);
+    r4d_chain_done();
+}
+template <int R>
+__global__ void ernie_mla_project_expand_rows(MlaProjArgs A) {
+    mla_project_expand_rows_body<R>(A);
+}
+template <int R>
+__global__ void r4dchain_ernie_mla_project_expand_rows(MlaProjArgs A) {
+    r4d_chain_wait();
+    mla_project_expand_rows_body<R>(A);
+    r4d_chain_done();
+}
+
+__device__ __forceinline__ void mla_project_body(MlaProjArgs A) {
     /* General strided fallback: 128 threads = 4 waves; each wave computes 1 output element (m, h, col). */
     const int lane = (int)(threadIdx.x & 31), wave = (int)(threadIdx.x >> 5);
     const int col = (int)blockIdx.x * 4 + wave;
@@ -1601,6 +1784,15 @@ __global__ void ernie_mla_project_kernel(MlaProjArgs A) {
     }
     sum = r4d_xor_sum<32>(sum);
     if (lane == 0) A.y[(long long)m * A.yp + (long long)(h * A.yw + col) * A.ys] = f2bf(sum);
+}
+
+__global__ void ernie_mla_project_kernel(MlaProjArgs A) {
+    mla_project_body(A);
+}
+__global__ void r4dchain_ernie_mla_project(MlaProjArgs A) {
+    r4d_chain_wait();
+    mla_project_body(A);
+    r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ ernie_mla_sparse_attn */
@@ -1778,9 +1970,12 @@ __device__ __forceinline__ void mla_merge(float& M, float& D, float (&Acc)[N], f
 }
 
 /* Cooperative decode kernel: NWAVES (8) waves per (h, m) block, wave w runs partition w; one barrier, every wave then folds the 8 states of its own
- * lanes' columns (the same fold order, so every wave holds the same bits) and writes its share of the output. */
+ * lanes' columns (the same fold order, so every wave holds the same bits) and writes its share of the output.
+ * The body of either form: the only early return (a block past the grid's heads or rows) is
+ * block-uniform, and the single __syncthreads below is reached by every thread of a live block, so no
+ * thread can return between the barrier and the completion (r4d_chain.h). */
 template <int L, int NWAVES, bool FP8 = false>
-__global__ void ernie_mla_sparse_attn_coop_kernel(MlaSparseArgs A) {
+__device__ __forceinline__ void mla_sparse_attn_coop_body(MlaSparseArgs A) {
     static_assert(L == 256 || L == 512, "L must be 256 or 512");
     static_assert(NWAVES == 8, "the partition count is 8");
     constexpr int CHUNKS = L / 256; /* 1 for L=256 (8 vals/lane), 2 for L=512 (16 vals/lane) */
@@ -1849,9 +2044,24 @@ __global__ void ernie_mla_sparse_attn_coop_kernel(MlaSparseArgs A) {
     }
 }
 
-/* Wave kernel (any row count): 4 waves per block handle 4 heads of the SAME token m (sharing KV rows in L1), the 8 partitions one after the other. */
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode heights:
+ * the cooperative form is the one a step of up to R4D_MLA_COOP_MAX (production 32) rows resolves to. */
+template <int L, int NWAVES, bool FP8 = false>
+__global__ void ernie_mla_sparse_attn_coop_kernel(MlaSparseArgs A) {
+    mla_sparse_attn_coop_body<L, NWAVES, FP8>(A);
+}
+template <int L, int NWAVES, bool FP8 = false>
+__global__ void r4dchain_ernie_mla_sparse_attn_coop(MlaSparseArgs A) {
+    r4d_chain_wait();
+    mla_sparse_attn_coop_body<L, NWAVES, FP8>(A);
+    r4d_chain_done();
+}
+
+/* Wave kernel (any row count): 4 waves per block handle 4 heads of the SAME token m (sharing KV rows in L1), the 8 partitions one after the other.
+ * The body of either form: the early return is wave-uniform (h is the wave's head) and there is no
+ * barrier in the body, so no wave can return between a barrier and the completion. */
 template <int L, bool FP8 = false>
-__global__ void ernie_mla_sparse_attn_wave_kernel(MlaSparseArgs A) {
+__device__ __forceinline__ void mla_sparse_attn_wave_body(MlaSparseArgs A) {
     static_assert(L == 256 || L == 512, "L must be 256 or 512");
     constexpr int CHUNKS = L / 256;
     constexpr int VPL = CHUNKS * 8;
@@ -1892,8 +2102,23 @@ __global__ void ernie_mla_sparse_attn_wave_kernel(MlaSparseArgs A) {
     }
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h). */
+template <int L, bool FP8 = false>
+__global__ void ernie_mla_sparse_attn_wave_kernel(MlaSparseArgs A) {
+    mla_sparse_attn_wave_body<L, FP8>(A);
+}
+template <int L, bool FP8 = false>
+__global__ void r4dchain_ernie_mla_sparse_attn_wave(MlaSparseArgs A) {
+    r4d_chain_wait();
+    mla_sparse_attn_wave_body<L, FP8>(A);
+    r4d_chain_done();
+}
+
+/* The general fallback, the body of either form: the early return is block-uniform and the
+ * `continue`s inside the key loop are block-uniform (the slot and the page depend on m and j only),
+ * so every barrier is reached by every thread of a live block. */
 template <bool FP8 = false>
-__global__ void ernie_mla_sparse_attn_kernel(MlaSparseArgs A) {
+__device__ __forceinline__ void mla_sparse_attn_body(MlaSparseArgs A) {
     /* General fallback: 128 threads per (m, h). Supports L <= 2048, R <= 512 using LDS for q/qr/acc. */
     __shared__ float smem[4];
     __shared__ float q_sh[2048];
@@ -1943,6 +2168,18 @@ __global__ void ernie_mla_sparse_attn_kernel(MlaSparseArgs A) {
         const float res = (den > 0.0f) ? (acc_sh[c] / den) : 0.0f;
         A.out[outb + (long long)c * A.outs] = f2bf(res);
     }
+}
+
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h). */
+template <bool FP8 = false>
+__global__ void ernie_mla_sparse_attn_kernel(MlaSparseArgs A) {
+    mla_sparse_attn_body<FP8>(A);
+}
+template <bool FP8 = false>
+__global__ void r4dchain_ernie_mla_sparse_attn(MlaSparseArgs A) {
+    r4d_chain_wait();
+    mla_sparse_attn_body<FP8>(A);
+    r4d_chain_done();
 }
 
 /* ernie_dsa_topk_tiled: words of the kept-list scratch (operand 11, flat i32) a launch of `rows` rows needs: 2 * topk + 2 a row, one verdict word a row. */
@@ -1996,6 +2233,9 @@ int r4d_rad_ernie_idx_query(const RadArgs* a, RadStream stream) {
     for (long long m = 0; m < M; ++m)
         if (((const int32_t*)pos.data)[m * pos.stride[0]] < 0) return RAD_E_SHAPE;
 #endif
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_idx_query_e4m3 is in kChained
+     * (r4d_rows.cpp). Above the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::ROWBLOCKS);
     if (D == 128 && R == 64 && q.stride[1] == 1 && qf.stride[1] == 1) {
         R4D_ARGS(IdxQueryFast128Args, F);
         R4D_VC(F, r4d_verdict::kFamMla);
@@ -2009,11 +2249,17 @@ int r4d_rad_ernie_idx_query(const RadArgs* a, RadStream stream) {
         if (M >= 16) {
             /* Prefill: 1 block of 8 waves (256 threads) per token m shares cos/sin across all H heads. */
             F.heads_per_block = (int)H;
-            R4D_KLAUNCH(R4D_KNAME(ernie_idx_query_fast128_kernel), dim3(1, (unsigned)M), dim3(256), (hipStream_t)stream, F);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_query_fast128), dim3(1, (unsigned)M), dim3(256), (hipStream_t)stream, F);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_idx_query_fast128_kernel), dim3(1, (unsigned)M), dim3(256), (hipStream_t)stream, F);
         } else {
             /* Decode: 4 heads (4 waves = 128 threads) per block for high CU spread. */
             F.heads_per_block = 4;
-            R4D_KLAUNCH(R4D_KNAME(ernie_idx_query_fast128_kernel), dim3((unsigned)((H + 3) / 4), (unsigned)M), dim3(128), (hipStream_t)stream, F);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_query_fast128), dim3((unsigned)((H + 3) / 4), (unsigned)M), dim3(128), (hipStream_t)stream, F);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_idx_query_fast128_kernel), dim3((unsigned)((H + 3) / 4), (unsigned)M), dim3(128), (hipStream_t)stream, F);
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
@@ -2026,7 +2272,10 @@ int r4d_rad_ernie_idx_query(const RadArgs* a, RadStream stream) {
     P.qfp = qf.stride[0]; P.qfs = qf.stride[1]; P.qsp = qs.stride[0]; P.qss = qs.stride[1];
     P.M = (int)M; P.H = (int)H; P.D = (int)D; P.R = (int)R;
     P.bf16_table = bf16_table ? 1 : 0; P.qfloor = qr.floor; P.qmax = qr.qmax;
-    R4D_KLAUNCH(R4D_KNAME(ernie_idx_query_kernel), dim3((unsigned)H, (unsigned)M), dim3(256), (hipStream_t)stream, P);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_query), dim3((unsigned)H, (unsigned)M), dim3(256), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_idx_query_kernel), dim3((unsigned)H, (unsigned)M), dim3(256), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -2066,6 +2315,10 @@ int r4d_rad_ernie_idx_key(const RadArgs* a, RadStream stream) {
         if (((const int32_t*)pos.data)[m * pos.stride[0]] < 0 || sl < -1 || sl >= slots) return RAD_E_SHAPE;
     }
 #endif
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_idx_key_e4m3 is in kChained
+     * (r4d_rows.cpp), and both of its forms (the one-wave scan and the parallel grid) have one. Above
+     * the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::FLAT);
     if (D == 128 && R == 64 && k.stride[1] == 1 && gm.stride[0] == 1 && bt.stride[0] == 1) {
         R4D_ARGS(IdxKeyFast128Args, F);
         R4D_VC(F, r4d_verdict::kFamMla);
@@ -2076,9 +2329,15 @@ int r4d_rad_ernie_idx_key(const RadArgs* a, RadStream stream) {
         F.eps = (float)eps; F.qfloor = qr.floor; F.qmax = qr.qmax;
         for (int i = 0; i < 32; ++i) F.inv[i] = tab.inv[i];
         if (M <= 64) {
-            R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_fast128_seq_kernel), dim3(1), dim3(32), (hipStream_t)stream, F);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_key_fast128_seq), dim3(1), dim3(32), (hipStream_t)stream, F);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_fast128_seq_kernel), dim3(1), dim3(32), (hipStream_t)stream, F);
         } else {
-            R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_fast128_par_kernel), dim3((unsigned)((M + 3) / 4)), dim3(128), (hipStream_t)stream, F);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_key_fast128_par), dim3((unsigned)((M + 3) / 4)), dim3(128), (hipStream_t)stream, F);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_fast128_par_kernel), dim3((unsigned)((M + 3) / 4)), dim3(128), (hipStream_t)stream, F);
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
@@ -2092,9 +2351,15 @@ int r4d_rad_ernie_idx_key(const RadArgs* a, RadStream stream) {
     P.M = (int)M; P.D = (int)D; P.R = (int)R; P.bf16_table = bf16_table ? 1 : 0; P.slots = (int)slots;
     P.eps = eps; P.qfloor = qr.floor; P.qmax = qr.qmax;
     if (P.M <= 64) {
-        R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_seq_kernel), dim3(1), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_key_seq), dim3(1), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_seq_kernel), dim3(1), dim3(256), (hipStream_t)stream, P);
     } else {
-        R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_par_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_key_par), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_idx_key_par_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -2150,15 +2415,30 @@ int r4d_rad_ernie_idx_logits(const RadArgs* a, RadStream stream) {
     if (P.D == 128 && P.qfs == 1) {
         /* R4D_MLA_IDXL_SMALL_MAX (default 4): largest row count served by the 2-tile form; 0 pins the 4-tile form. */
         static const int idxl_small_max = r4d_ernie::r4d_pin_env("R4D_MLA_IDXL_SMALL_MAX", r4d_ernie::pin::kMlaIdxlSmallMax);
+        /* The chained forms at decode heights (r4d_chain.h): the row ernie_idx_logits_e4m3 is in
+         * kChained behind its group (r4d_chain_groups.h), and both tile counts have a chained
+         * entry, so the row's answer does
+         * not depend on which one the geometry picks. Above the family's row limit (r4d_chain.h) the plain entry. */
+        const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::ROWBLOCKS);
         if (r4d_ernie::pin::idxl_small(P.M, idxl_small_max) && P.L <= 2048) {
-            R4D_KLAUNCH(R4D_KNAME(ernie_idx_logits_wmma128_kernel<2>), dim3((unsigned)((P.L + 31) / 32), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_logits_wmma128<2>), dim3((unsigned)((P.L + 31) / 32), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_idx_logits_wmma128_kernel<2>), dim3((unsigned)((P.L + 31) / 32), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
         } else {
-            R4D_KLAUNCH(R4D_KNAME(ernie_idx_logits_wmma128_kernel<4>), dim3((unsigned)((P.L + 63) / 64), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_logits_wmma128<4>), dim3((unsigned)((P.L + 63) / 64), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_idx_logits_wmma128_kernel<4>), dim3((unsigned)((P.L + 63) / 64), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 #endif
-    R4D_KLAUNCH(R4D_KNAME(ernie_idx_logits_kernel), dim3((unsigned)((P.L + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    /* ...and the fallback kernel, which a head_dim other than 128 or a strided qf resolves to. */
+    if (r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::ROWBLOCKS))
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_idx_logits), dim3((unsigned)((P.L + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_idx_logits_kernel), dim3((unsigned)((P.L + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -2192,19 +2472,29 @@ static void dsel_note_route(const char* op, int nb, const char* why) {
     else std::fprintf(stderr, "r4d: ernie_dsa_%s: %s\n", op[0] == 't' ? "topk_tiled (one tile)" : "select", why ? why : "old kernel");
 }
 
-/* The multi-block select over operands already in `P` (scores, positions, requests, table, outputs, geometry): init, four radix passes, count, gather, finalize. */
-static int run_dsel_multi(r4d_ernie_mla::DsaSelectArgs P, int nb, RadStream stream) {
+/* The multi-block select over operands already in `P` (scores, positions, requests, table, outputs, geometry): init, four radix passes, count, gather, finalize.
+ * Every one of the nine launches has a chained entry and takes it where `ch` is set, so one chain
+ * record brackets the whole protocol: the launches are issued back to back with no host read of the
+ * scratch between them (the only host state that changes is P.pass, a kernel argument), and each
+ * launch's blocks read the scratch only after the wait, which the chain's release/acquire orders
+ * behind the launch in front (r4d_chain.h). */
+static int run_dsel_multi(r4d_ernie_mla::DsaSelectArgs P, int nb, RadStream stream, bool ch) {
     using namespace r4d_ernie_mla;
     P.nb = nb; P.pass = 0;
     const dim3 g1((unsigned)P.M), gn((unsigned)nb, (unsigned)P.M);
-    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_init_kernel), g1, dim3(256), (hipStream_t)stream, P);
+    if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_dsa_sel_init), g1, dim3(256), (hipStream_t)stream, P);
+    else    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_init_kernel), g1, dim3(256), (hipStream_t)stream, P);
     for (int pass = 0; pass < 4; ++pass) {
         P.pass = pass;
-        R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_pass_kernel), gn, dim3(256), (hipStream_t)stream, P);
+        if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_dsa_sel_pass), gn, dim3(256), (hipStream_t)stream, P);
+        else    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_pass_kernel), gn, dim3(256), (hipStream_t)stream, P);
     }
-    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_count_kernel), gn, dim3(256), (hipStream_t)stream, P);
-    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_gather_kernel), gn, dim3(256), (hipStream_t)stream, P);
-    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_final_kernel), g1, dim3(256), (hipStream_t)stream, P);
+    if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_dsa_sel_count), gn, dim3(256), (hipStream_t)stream, P);
+    else    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_count_kernel), gn, dim3(256), (hipStream_t)stream, P);
+    if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_dsa_sel_gather), gn, dim3(256), (hipStream_t)stream, P);
+    else    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_gather_kernel), gn, dim3(256), (hipStream_t)stream, P);
+    if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_dsa_sel_final), g1, dim3(256), (hipStream_t)stream, P);
+    else    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_sel_final_kernel), g1, dim3(256), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -2251,8 +2541,16 @@ int r4d_rad_ernie_dsa_select(const RadArgs* a, RadStream stream) {
     if (nb > 0 && P.vc.log) { dsel_note_route("select", 0, "validation on: the single-block kernel keeps the whole-row NaN / +inf refusal"); nb = 0; }
     else if (nb > 0 && slots.shape[1] < r4d_ernie_mla::kDselBins + 2 * nb) { dsel_note_route("select", 0, "slots row narrower than 1024 + 2 nb words: the single-block kernel"); nb = 0; }
     else if (nb > 0) dsel_note_route("select", nb, nullptr);
-    if (nb > 0) return run_dsel_multi(P, nb, stream);
-    R4D_KLAUNCH(R4D_KNAME(ernie_dsa_select_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_dsa_select_f32 is in kChained
+     * (r4d_rows.cpp), and the single-block kernel and every one of the multi-block protocol's nine
+     * launches has a chained entry, so the row's answer does not depend on which form the geometry
+     * and the validation mode resolve to. Above the family's row limit (r4d_chain.h) every launch stays plain. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::FLAT);
+    if (nb > 0) return run_dsel_multi(P, nb, stream, ch);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_dsa_select), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_dsa_select_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -2363,7 +2661,10 @@ int r4d_rad_ernie_dsa_topk_tiled(const RadArgs* a, RadStream stream) {
             Q.M = (int)M; Q.L = (int)tl; Q.S = (int)S; Q.B = (int)lbt.shape[1]; Q.topk = (int)topk; Q.window = (int)window; Q.bs = (int)bs;
             Q.pages = (int)pages_sel; Q.out_w = (int)ids.shape[1];
             Q.scr = (int32_t*)kept.data; Q.scrp = 2LL * topk + 2; Q.flags = (int32_t*)kept.data + (long long)M * Q.scrp; Q.tiled = 1; Q.bound = (int)bound;
-            const int rc2 = run_dsel_multi(Q, nb_one, stream);
+            /* The tiled op's own one-tile select: its row (ernie_dsa_topk_tiled_f32) is not in
+             * kChained -- the tile loop is host-driven, a launch a tile -- so this protocol stays
+             * plain even where the caller's `chain` parameter is set. */
+            const int rc2 = run_dsel_multi(Q, nb_one, stream, false);
             if (rc2 != RAD_OK) return rc2;
             break;
         }
@@ -2415,6 +2716,10 @@ int r4d_rad_ernie_mla_project(const RadArgs* a, RadStream stream) {
     P.M = (int)x.shape[0]; P.H = (int)H; P.kd = (int)kd; P.vd = (int)vd; P.L = (int)L;
     P.xw = (int)xw; P.yw = (int)yw; P.absorb = absorb ? 1 : 0;
 
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_mla_project_bf16 is in kChained
+     * (r4d_rows.cpp), and every R the row count can resolve to has one. Above the family's row limit (r4d_chain.h) the
+     * plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::ROWBLOCKS);
     if (P.xs == 1 && P.ws == 1 && P.ys == 1) {
         /* R4D_MLA_PROJ_ROWS (default 0 = the rule: 1/2/4/8/16 rows a block by M): 1 pins one row a block for every M. */
         static const int proj_rows = r4d_ernie::r4d_pin_env("R4D_MLA_PROJ_ROWS", r4d_ernie::pin::kMlaProjRows);
@@ -2422,23 +2727,48 @@ int r4d_rad_ernie_mla_project(const RadArgs* a, RadStream stream) {
         if (absorb) {
             const unsigned bx = (unsigned)((P.L + 127) / 128);
             const unsigned bz = (unsigned)((P.M + R - 1) / R);
-            if (R == 16)      R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<16>), dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else if (R == 8)  R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<8>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else if (R == 4)  R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<4>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else if (R == 2)  R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<2>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else              R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<1>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            if (R == 16) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_absorb_rows<16>), dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<16>), dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else if (R == 8) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_absorb_rows<8>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<8>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else if (R == 4) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_absorb_rows<4>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<4>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else if (R == 2) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_absorb_rows<2>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<2>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_absorb_rows<1>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_absorb_rows<1>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            }
         } else {
             const unsigned bx = (unsigned)((P.vd + 3) / 4);
             const unsigned bz = (unsigned)((P.M + R - 1) / R);
-            if (R == 16)      R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<16>), dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else if (R == 8)  R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<8>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else if (R == 4)  R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<4>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else if (R == 2)  R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<2>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
-            else              R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<1>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            if (R == 16) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_expand_rows<16>), dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<16>), dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else if (R == 8) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_expand_rows<8>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<8>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else if (R == 4) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_expand_rows<4>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<4>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else if (R == 2) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_expand_rows<2>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<2>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            } else {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project_expand_rows<1>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_expand_rows<1>),  dim3(bx, (unsigned)P.H, bz), dim3(128), (hipStream_t)stream, P);
+            }
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
-    R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_kernel), dim3((unsigned)((yw + 3) / 4), (unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_project), dim3((unsigned)((yw + 3) / 4), (unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_mla_project_kernel), dim3((unsigned)((yw + 3) / 4), (unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -2496,36 +2826,56 @@ int r4d_rad_ernie_mla_sparse_attn(const RadArgs* a, RadStream stream) {
                               (((uintptr_t)P.kv & 15u) == 0u) && (((uintptr_t)P.out & 15u) == 0u) &&
                               ((P.qp & 7) == 0) && ((P.qrp & 1) == 0) &&
                               ((P.kvp0 & 7) == 0) && ((P.kvp2 & 7) == 0) && ((P.outp & 7) == 0);
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_mla_sparse_attn_bf16 is in
+     * kChained behind its group (r4d_chain_groups.h), and every variant the launcher can pick
+     * has a chained entry -- the
+     * cooperative and the wave form at both latent widths and both cache layouts, and the general
+     * fallback -- so the row's answer does not depend on the variant. Above the family's row limit (r4d_chain.h) every
+     * launch stays plain. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::ROWBLOCKS);
     if (fast_aligned) {
         /* R4D_MLA_COOP_MAX (default 8): largest row count served by the 8-wave cooperative kernel; 0 pins the wave kernel. */
         static const int mla_coop_max = r4d_ernie::r4d_pin_env("R4D_MLA_COOP_MAX", r4d_ernie::pin::kMlaCoopMax);
         if (r4d_ernie::pin::mla_coop(P.M, P.W, mla_coop_max)) {
             /* Decode / small-M: 8 waves (256 threads) per head cooperating across W with 0 inner barriers. */
-            if (fp8 && P.L == 512)
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<512, 8, true>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
-            else if (fp8)
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<256, 8, true>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
-            else if (P.L == 512)
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<512, 8>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
-            else
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<256, 8>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+            if (fp8 && P.L == 512) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_coop<512, 8, true>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<512, 8, true>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+            } else if (fp8) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_coop<256, 8, true>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<256, 8, true>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+            } else if (P.L == 512) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_coop<512, 8>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<512, 8>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+            } else {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_coop<256, 8>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_coop_kernel<256, 8>), dim3((unsigned)P.H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+            }
         } else {
             /* Prefill / short-W: 4 waves per block (4 heads of same token sharing KV in L1), 0 LDS, 0 barriers. */
-            if (fp8 && P.L == 512)
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<512, true>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
-            else if (fp8)
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<256, true>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
-            else if (P.L == 512)
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<512>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
-            else
-                R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<256>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            if (fp8 && P.L == 512) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_wave<512, true>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<512, true>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            } else if (fp8) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_wave<256, true>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<256, true>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            } else if (P.L == 512) {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_wave<512>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<512>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            } else {
+                if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn_wave<256>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+                else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_wave_kernel<256>), dim3((unsigned)((P.H + 3) / 4), (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+            }
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
-    if (fp8)
-        R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_kernel<true>), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
-    else
-        R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_kernel<false>), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    if (fp8) {
+        if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn<true>), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+        else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_kernel<true>), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    } else {
+        if (ch) R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_sparse_attn<false>), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+        else    R4D_KLAUNCH(R4D_KNAME(ernie_mla_sparse_attn_kernel<false>), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -2549,6 +2899,8 @@ struct LatentStoreArgs {
     int flip;   /* DIAGNOSTIC (bf16_ds_mla only, RADIANCE_DIAG_ID_FLIP): 1 = flip the low bit of each tile's first value, 2 = only tile 0 of slots 7 mod 61 */
     r4d_verdict::Vc vc;   /* this launch's event log (device memory the library owns; constant across replays) */
     int i8;   /* integer row (v2): 0 = fp8_ds_mla, 2 i8_ds_mla, 3 i10_ds_mla, 4 i12_ds_mla (the MlaSparseArgs fmt numbering); exact f32 scale absmax / (2^(7 + lb) - 1) */
+    int sw, sr;   /* token split: the world W and this rank r (sw == 1: the whole row, today's form) */
+    long long rb;   /* a FULL row's bytes, the divisor and the unsplit row pitch (rowbytes / sw is the split row's) */
 };
 /* correctly rounded f32 division on the card (libref divides with IEEE '/'; the emulator compiles this as host code) */
 __device__ __forceinline__ float r4d_div_rn(float a, float b) {
@@ -2561,7 +2913,10 @@ __device__ __forceinline__ float r4d_div_rn(float a, float b) {
 namespace r4d_ernie_mla {
 constexpr int kLatentTopScaleExp = 120;
 constexpr unsigned kLatentTopCode = 0x77u;
-__global__ void ernie_mla_latent_store_kernel(LatentStoreArgs A) {
+/* The body, a __device__ function because a row returns early (a dropped or refused slot, a non-finite
+ * latent); every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry
+ * brackets the call rather than the body bracketing itself. */
+__device__ __forceinline__ void mla_latent_store_body(LatentStoreArgs A) {
     __shared__ float smem[8];
     __shared__ int ismem[8];
     const int m = (int)blockIdx.x, tid = (int)threadIdx.x;
@@ -2569,7 +2924,9 @@ __global__ void ernie_mla_latent_store_kernel(LatentStoreArgs A) {
     const int s = A.slots[(long long)m * A.ss];
     if (s < -1 || s >= A.pages * A.bs) { if (tid == 0) r4d_verdict::raise(A.vc.log, 1u); return; }   /* libref refuses; the card stores nothing for the row and raises event bit 1 (g_mla_log) */
     if (s < 0) return;
-    uint8_t* row = A.cache + (long long)(s / A.bs) * A.cp0 + (long long)(s % A.bs) * A.cp2;
+    uint8_t* row = A.sw > 1
+        ? A.cache + (long long)(s / A.bs) * A.cp0 + (long long)((s % A.bs) / A.sw) * A.rb
+        : A.cache + (long long)(s / A.bs) * A.cp0 + (long long)(s % A.bs) * A.cp2;
     const uint16_t* x = A.src + (long long)m * A.sp;
     const int nt = A.L / A.qb;
     {   /* a non-finite latent value has no scale: libref refuses the launch before any store; here the row is skipped whole, before its first byte, and latched */
@@ -2577,6 +2934,9 @@ __global__ void ernie_mla_latent_store_kernel(LatentStoreArgs A) {
         for (int c = tid; c < A.L; c += 128) bad |= !(fabsf(__uint_as_float((uint32_t)x[c] << 16)) <= 3.4028234663852886e38f);
         if (block_sum_i(bad, ismem, 128)) { if (tid == 0) r4d_verdict::raise(A.vc.log, 1u); return; }
     }
+    /* token split: this rank stores only the slots s with s % W == r. Every rank validates every row first (the finiteness check above latches
+     * a non-finite row on EVERY rank, as libref's host scan refuses it on every rank); only the store is the owner's. */
+    if (A.sw > 1 && s % A.sw != A.sr) return;
     for (int t = 0; t < nt; ++t) {
         float amax = 0.0f;
         for (int c = t * A.qb + tid; c < (t + 1) * A.qb; c += 128) amax = fmaxf(amax, fabsf(__uint_as_float((uint32_t)x[c] << 16)));
@@ -2646,6 +3006,314 @@ __global__ void ernie_mla_latent_store_kernel(LatentStoreArgs A) {
         rp[2 * c + 1] = (uint8_t)(bits >> 8);
     }
 }
+__global__ void ernie_mla_latent_store_kernel(LatentStoreArgs A) {
+    mla_latent_store_body(A);
+}
+__global__ void r4dchain_ernie_mla_latent_store(LatentStoreArgs A) {
+    r4d_chain_wait();
+    mla_latent_store_body(A);
+    r4d_chain_done();
+}
+
+/* ernie_latent_pack (libref/ref_ernie_latent_split.cpp): one block a send row k. s = need[rank*cap + k]; s == -1 writes R zero bytes, else the R bytes at cache byte
+ * (s / bs) * cp0 + ((s % bs) / world) * R. libref refuses a need entry below -1, at or past pages*bs, or a non-pad slot this rank does not own (s % world != rank),
+ * before any store; a card cannot refuse before it stores (the need list is device data), so the kernel skips such a row entirely (no byte of send row k is written)
+ * and raises event bit 4 of the MLA family log (g_mla_log). The skipped row keeps its previous bytes, which the all_gather would consume, so this log is ALWAYS ON
+ * (R4D_VC_ALWAYS: kept and polled by the engine before the step's commit with validation off too; no extra launch); the host launcher refuses it where its operands are
+ * host memory (host builds and the emulator) unless R4D_MLA_VALIDATE=0 (a test of the card form). Rows before a bad one in the same launch are packed: detection after
+ * the fact. One block a row, no ordering between blocks; each send row is written by exactly one block, so there is no race.
+ *
+ * The optional `lp_cnt` (i32 [world], the need op's per-owner distinct counts) bounds the rows: only k < lp_cnt[rank] is written, and a block at or past it returns
+ * before it reads the need list. The launch stays at cap blocks (the shape is the recorded one), so the grid is unchanged; the rows past the count are left as they
+ * were, which is allowed because the attention reaches the staging only through sl2, and sl2 names only k < count (arch/ernie55/ernie55_lp_plan.h). Absent, the count
+ * is cap and every row is packed exactly as before. */
+struct LatentPackArgs {
+    const int32_t* need;
+    const uint8_t* cache;
+    uint8_t* send;
+    const int32_t* lp_cnt;   /* optional: this rank's distinct-row count (null = cap) */
+    long long np, cp0, sp;   /* need row pitch (elements), cache page pitch (bytes), send row pitch (bytes) */
+    int cap, R, bs, world, rank, pages;
+    r4d_verdict::Vc vc;   /* this launch's event log (device memory the library owns; constant across replays) */
+};
+__global__ void ernie_latent_pack_kernel(LatentPackArgs A) {
+    const int k = (int)blockIdx.x, tid = (int)threadIdx.x;
+    if (k >= A.cap) return;
+    /* the counted rows only: a block past the count does no work (and reads no need entry) */
+    const int cnt = A.lp_cnt ? (A.lp_cnt[A.rank] < A.cap ? A.lp_cnt[A.rank] : A.cap) : A.cap;
+    if (k >= cnt) return;
+    const int s = A.need[(long long)(A.rank * A.cap + k) * A.np];
+    if (s < -1 || (long long)s >= (long long)A.pages * A.bs || (s >= 0 && s % A.world != A.rank)) {   /* 64-bit bound: pages * bs may pass INT32_MAX */
+      /* libref refuses; the card writes nothing for the row and raises event bit 4 */
+        if (tid == 0) r4d_verdict::raise(A.vc.log, 4u);
+        return;
+    }
+    uint8_t* dst = A.send + (long long)k * A.sp;
+    if (s < 0) {   /* -1: R zero bytes */
+        for (int i = tid; i < A.R; i += blockDim.x) dst[i] = 0;
+        return;
+    }
+    const uint8_t* src = A.cache + (long long)(s / A.bs) * A.cp0 + (long long)((s % A.bs) / A.world) * A.R;
+    for (int i = tid; i < A.R; i += blockDim.x) dst[i] = src[i];
+}
+
+/* ---------------------------------------------------------------- ernie_latent_need
+ *
+ * libref/ref_ernie_latent_split.cpp: the de-duplicated owner-major list of the selected slots (need) and the remap the attention
+ * reads staging through (sl2). libref collects each owner's distinct slots and sorts them; the device marks a two-level bitmap and
+ * reads the same ascending list out of it, so the bytes are libref's:
+ *   level 1  pbits has one bit per page id in [0, 2^31 / bs) (page = s / bs); every non-pad entry atomicOrs its page's bit. An
+ *            exclusive popcount scan over the bitmap's words (wpre) gives each marked page its dense rank d, in ascending page order.
+ *   level 2  mask[d] is the bs-bit set of the offsets referenced in dense page d (bs <= 64: one u64).
+ *   owner    obase[o][d] counts owner o's slots in the dense pages before d, so a slot's index in its owner's list is
+ *            obase[o][d] + popcount(mask[d] & ownermask_o & below(off)): no sort, no order between blocks, deterministic.
+ * The bound Dmax = min(M * width, NP, max_seqs * (ceil(max_ctx / bs) + 1)) (NP = ceil(INT32_MAX / bs), the page-id count) is on the
+ * COUNT of distinct pages one launch references, never on the page-id range: level 1 covers every page id, so a launch naming a few
+ * high page ids needs exactly what one naming a few low ones does. A launch above that bound, or with a per-owner count above cap, is
+ * refused before the first store: on the host (the emulator, host builds) by the launcher's scan, on a card by the passes themselves.
+ * The word prefix is the first pass that can see the count, so every pass after it reads flags[1] first and returns when it is set
+ * (mark offsets, owner prefix, scatter). The per-owner over-cap latch is kept in its OWN word, flags[2], not in flags[1]: the owner
+ * prefix raises it (atomicOr) while it is also reading flags[1], and a same-word latch would be a formal data race with that read;
+ * the scatter, which runs after the owner prefix on the stream, tests flags[1] | flags[2]. Every index into a Dmax-sized array carries its
+ * own `d < Dmax` guard whatever the flags hold: a launch naming more pages than Dmax can then only leave the arena as the clear
+ * pass left it, and no pass ever reads or writes past a part. The refusal raises
+ * event bit 8 of the MLA log (the scatter's first act), need and sl2 keep what they held, and lp_cnt -- the one output a refusal
+ * still defines -- is written 0, so the pack and the gather that read it move nothing. The decision depends only on the slot
+ * list, which is identical on every rank, so all ranks refuse together.
+ *
+ * lp_cnt [world] (the fourth operand) is owner o's distinct-slot count, the `cnt` the owner-prefix pass already computes: the
+ * scatter's owner block writes it beside the list, and the pack and the all_gather read it to move only the counted rows. It is
+ * pure device data computed locally on every rank from the identical slot list, so it adds no cross-rank dependency.
+ */
+struct LatentNeedArgs {
+    const int32_t* slots;
+    int32_t* need;
+    int32_t* sl2;
+    int32_t* cnt;                  /* lp_cnt [world] OUT: owner o's distinct-slot count (required) */
+    long long ss, sc;              /* slots: row pitch and column stride, in elements */
+    long long np;                  /* need: element pitch */
+    long long s0, s1;              /* sl2: row pitch and column stride, in elements */
+    long long cn;                  /* lp_cnt: element pitch */
+    int M, width, world, bs, cap, Dmax, NW;
+    int NWe;                       /* effective level-1 words the passes touch: ceil(pages/32) when the optional cache operand is present, else NW (the worst case) */
+    int pages;                     /* the optional cache's shape[0] (the KV pool page count); 0 = operand absent, the bitmap covers every page id */
+    unsigned* pbits;               /* NW u32: one bit per page id (only the first NWe words are ever touched) */
+    unsigned* wpre;                /* NW u32: exclusive popcount prefix of pbits */
+    unsigned long long* mask;      /* Dmax u64: the offsets of each dense page */
+    unsigned* dpage;               /* Dmax u32: dense page -> page id */
+    unsigned* obase;               /* world * (Dmax + 1) u32: per-owner exclusive prefix over the dense pages */
+    unsigned* flags;               /* [0] = D (the dense page count), [1] = the refusal bits the mark-pages / word-prefix launches raise, [2] = the per-owner over-cap latch the owner-prefix launch raises (its own word, so the masked read of [1] in that launch never races the atomicOr) */
+    r4d_verdict::Vc vc;            /* this launch's event log (device memory the library owns; constant across replays) */
+};
+
+__device__ __forceinline__ unsigned need_pop64(unsigned long long v) { return (unsigned)__builtin_popcountll(v); }
+/* The offsets inside a page that owner o owns: block_size % world == 0, so the owner of a slot depends only on its offset. */
+__device__ __forceinline__ unsigned long long need_owner_mask(int o, int world, int bs) {
+    unsigned long long m = 0;
+    for (int off = o; off < bs; off += world) m |= 1ull << off;
+    return m;
+}
+/* The dense rank of a page: the words before it, plus the bits below it in its own word. */
+__device__ __forceinline__ int need_page_rank(const LatentNeedArgs& A, int page) {
+    const int w = page >> 5, b = page & 31;
+    return (int)(A.wpre[w] + (unsigned)__builtin_popcount(A.pbits[w] & ((1u << b) - 1u)));
+}
+
+/* 1. clear: the page bitmap, the offset masks and the flags. One fixed grid with a grid-stride loop: the arena is a few MiB. */
+__global__ void ernie_latent_need_clear_kernel(LatentNeedArgs A) {
+    const int t = (int)threadIdx.x, n = blockDim.x * gridDim.x;
+    int total = A.NWe > A.Dmax ? A.NWe : A.Dmax;   /* NWe: only the words the pool spans, not the worst-case NW (the rest are never read) */
+    if (total < 8) total = 8;
+    /* the index is 64-bit: a card's Dmax is capped well below INT32_MAX (need_dmax bounds it by the page-id count NP), so `i += n`
+     * cannot wrap, but a long long makes that independent of the cap */
+    for (long long i = (long long)(int)blockIdx.x * blockDim.x + t; i < total; i += n) {
+        if (i < A.NWe) A.pbits[i] = 0u;
+        if (i < A.Dmax) A.mask[i] = 0ull;
+        if (i < 8) A.flags[i] = 0u;
+    }
+}
+
+/* 2. mark pages: one bit per page any non-pad entry names. A slot below -1 is libref's refusal (flag bit 1); nothing else is
+ * written for it, and the scatter stores nothing at all. */
+__global__ void ernie_latent_need_mark_pages_kernel(LatentNeedArgs A) {
+    const int t = (int)threadIdx.x, n = blockDim.x * gridDim.x;
+    const long long total = (long long)A.M * (long long)A.width;
+    for (long long e = (long long)(int)blockIdx.x * blockDim.x + t; e < total; e += n) {
+        const int m = (int)(e / A.width), j = (int)(e % A.width);
+        const int s = A.slots[m * A.ss + j * A.sc];
+        if (s < -1) { atomicOr(&A.flags[1], 1u); continue; }
+        if (s < 0) continue;
+        /* a slot at or past the pool (s / bs >= pages) is a pad when the cache operand names the pool: no bit, exactly as -1.
+         * ernie_mla_sparse_attn already masks s >= pages*bs invalid, so such a slot contributes nothing to attention either way. */
+        if (A.pages > 0 && (long long)s >= (long long)A.pages * A.bs) continue;
+        const int page = s / A.bs;
+        atomicOr(&A.pbits[page >> 5], 1u << (page & 31));
+    }
+}
+
+/* 3. word prefix: the exclusive popcount scan of the page bitmap, and the dense page count D. One block of 256 threads, each
+ * owning a CONTIGUOUS chunk of ceil(NW / 256) words (so thread t's words all precede thread t+1's in the natural order the rank
+ * needs), a Hillis-Steele scan of the 256 per-thread totals in LDS, then each thread writes its chunk with a running total: the
+ * simplest correct form, no second launch. wpre[w] is the popcount of the words before w, which need_page_rank adds to. D > Dmax
+ * is flag bit 2. */
+__global__ void ernie_latent_need_word_prefix_kernel(LatentNeedArgs A) {
+    __shared__ unsigned sh[256];
+    const int t = (int)threadIdx.x;
+    const int NW = A.NWe;                             /* the words the pool spans (the worst case when no cache operand names it) */
+    const int chunk = (NW + 255) >> 8;                /* words per thread; the last threads may own none */
+    const int lo = t * chunk, hi = lo + chunk < NW ? lo + chunk : NW;
+    unsigned run = 0;
+    for (int w = lo; w < hi; ++w) run += (unsigned)__builtin_popcount(A.pbits[w]);
+    sh[t] = run;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const unsigned v = t >= off ? sh[t - off] : 0u;
+        __syncthreads();
+        if (t >= off) sh[t] += v;
+        __syncthreads();
+    }
+    const unsigned base = sh[t] - run;   /* the exclusive prefix of the words before this thread's chunk */
+    run = 0;
+    for (int w = lo; w < hi; ++w) {
+        A.wpre[w] = base + run;
+        run += (unsigned)__builtin_popcount(A.pbits[w]);
+    }
+    if (t == 0) {
+        const unsigned D = sh[255];
+        A.flags[0] = D;
+        if (D > (unsigned)A.Dmax) atomicOr(&A.flags[1], 2u);
+    }
+}
+
+/* 4. mark offsets: the bit of every non-pad entry in its dense page's mask, and the dense page -> page map. Several entries of one
+ * page write the same dpage[d], so that store is a benign race (identical values). A launch the word prefix refused (D > Dmax, or a
+ * slot below -1) does nothing at all, and a dense rank past Dmax is skipped by its own guard whatever the flags say. */
+__global__ void ernie_latent_need_mark_offsets_kernel(LatentNeedArgs A) {
+    /* Refused upstream (D > Dmax, or a slot below -1): this pass stores nothing and the scatter raises the verdict. The return is
+     * uniform: flags[1] is written by the mark-pages and word-prefix launches, both already complete, and by nothing in this launch
+     * (this pass has no store to it and no later pass has run), so every thread of the block reads the same bits. This pass has no
+     * barrier at all, so even a divergent return would be safe; the test is here to leave the arena as the clear pass left it. */
+    if (A.flags[1] != 0u) return;
+    const int t = (int)threadIdx.x, n = blockDim.x * gridDim.x;
+    const long long total = (long long)A.M * (long long)A.width;
+    for (long long e = (long long)(int)blockIdx.x * blockDim.x + t; e < total; e += n) {
+        const int m = (int)(e / A.width), j = (int)(e % A.width);
+        const int s = A.slots[m * A.ss + j * A.sc];
+        if (s < 0) continue;   /* a pad, or a slot the mark-pages kernel flagged */
+        if (A.pages > 0 && (long long)s >= (long long)A.pages * A.bs) continue;   /* out of pool: a pad (no bit was set for it) */
+        const int page = s / A.bs, off = s - page * A.bs;
+        const int d = need_page_rank(A, page);
+        if (d >= A.Dmax) continue;   /* the rank is past the mask's bound: dpage[d] and mask[d] are never reached with it */
+        A.dpage[d] = (unsigned)page;
+        const unsigned long long bit = 1ull << off;
+        unsigned* mw = (unsigned*)A.mask + 2 * d;   /* a u64 atomicOr as two u32 halves */
+        atomicOr(&mw[0], (unsigned)bit);
+        atomicOr(&mw[1], (unsigned)(bit >> 32));
+    }
+}
+
+/* 5. owner prefix: per owner, the exclusive scan over the dense pages of popcount(mask[d] & ownermask_o) into obase[o][d], and
+ * obase[o][D] = count_o. One block an owner (world <= 8), the same contiguous-chunk two-pass form as the word prefix (thread t owns
+ * the dense pages [t*chunk, t*chunk+chunk), so the per-thread totals scan in natural page order). count_o > cap is flag bit 4.
+ * A launch the word prefix refused does nothing at all, and the page count is clamped to Dmax so every mask[d] / obase[..][d] index
+ * is in bounds whatever flags[0] holds. */
+__global__ void ernie_latent_need_owner_prefix_kernel(LatentNeedArgs A) {
+    const int o = (int)blockIdx.x;
+    if (o >= A.world) return;
+    /* Refused upstream: this pass stores nothing, and the scatter raises the verdict. ONLY flags[1] is tested here -- the bits an
+     * earlier launch wrote and that cannot change during this one: bit 0 (a slot below -1, ernie_latent_need_mark_pages_kernel) and
+     * bit 1 (D > Dmax, ernie_latent_need_word_prefix_kernel). The per-owner over-cap latch lives in its OWN word, flags[2], written
+     * by THIS launch (another owner's block) and read only by the scatter launch that follows it on the stream: keeping it off
+     * flags[1] removes the formal data race a same-launch atomicOr(&flags[1], ...) would have with this masked read. The read is
+     * block-uniform (flags[1] is immutable during this launch), so the return is uniform and no thread is left at the __syncthreads. */
+    if (A.flags[1] != 0u) return;
+    __shared__ unsigned sh[256];
+    const int t = (int)threadIdx.x;
+    /* the dense page count, clamped: the word prefix sets flag bit 2 when it exceeds Dmax, so this is D itself on every launch that
+     * gets here, and the clamp is what keeps the indices below in bounds if it ever did not */
+    const int D = A.flags[0] < (unsigned)A.Dmax ? (int)A.flags[0] : A.Dmax;
+    const unsigned long long om = need_owner_mask(o, A.world, A.bs);
+    const int chunk = (D + 255) >> 8;
+    const int lo = t * chunk, hi = lo + chunk < D ? lo + chunk : D;
+    unsigned run = 0;
+    for (int d = lo; d < hi; ++d) run += need_pop64(A.mask[d] & om);
+    sh[t] = run;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const unsigned v = t >= off ? sh[t - off] : 0u;
+        __syncthreads();
+        if (t >= off) sh[t] += v;
+        __syncthreads();
+    }
+    const unsigned base = sh[t] - run;
+    run = 0;
+    for (int d = lo; d < hi; ++d) {
+        A.obase[(long long)o * ((long long)A.Dmax + 1) + d] = base + run;
+        run += need_pop64(A.mask[d] & om);
+    }
+    if (t == 0) {
+        const unsigned cnt = sh[255];
+        A.obase[(long long)o * ((long long)A.Dmax + 1) + D] = cnt;
+        /* the per-owner over-cap latch, in its own word so it never races this launch's flags[1] read */
+        if ((long long)cnt > (long long)A.cap) atomicOr(&A.flags[2], 1u);
+    }
+}
+
+/* 6. scatter: need and sl2, only when no flag is set. Blocks [0, world) write one owner's list (its set bits in ascending order,
+ * then -1 up to cap); the rest write the remap. Every element of need is written exactly once, so there is no race and no need to
+ * clear it first. The flags are read before the first store: a refused launch leaves both outputs as they were (the card's verdict). */
+__global__ void ernie_latent_need_scatter_kernel(LatentNeedArgs A) {
+    const int t = (int)threadIdx.x;
+    /* The accumulated refusal: flags[1] (a slot below -1, or D > Dmax) OR flags[2] (a per-owner count above cap, raised by the
+     * owner-prefix launch). Both launches are complete on the stream before this one, which writes neither word, so the read is the
+     * same for every thread and no thread is left at a barrier (there is none). */
+    if ((A.flags[1] | A.flags[2]) != 0u) {   /* libref would have refused this slot list: store nothing, latch the verdict (bit 8) */
+        if (t == 0 && blockIdx.x == 0) {
+            r4d_verdict::raise(A.vc.log, 8u);
+            /* the counts are the one output a refusal still defines: 0, so a consumer that reads them
+             * anyway (the pack and the gather) moves nothing rather than a stale count */
+            for (int o = 0; o < A.world; ++o) A.cnt[(long long)o * A.cn] = 0;
+        }
+        return;
+    }
+    const int bid = (int)blockIdx.x;
+    if (bid < A.world) {
+        /* the flag is clear, so the word prefix's count is within Dmax; the clamp keeps every obase/mask index in bounds regardless */
+        const int o = bid, D = A.flags[0] < (unsigned)A.Dmax ? (int)A.flags[0] : A.Dmax;
+        const unsigned long long om = need_owner_mask(o, A.world, A.bs);
+        for (int d = t; d < D; d += blockDim.x) {
+            const unsigned base = A.obase[(long long)o * ((long long)A.Dmax + 1) + d];
+            unsigned long long m = A.mask[d];
+            while (m) {
+                const int off = __builtin_ctzll(m);
+                m &= m - 1;
+                if (off % A.world != o) continue;
+                const int k = (int)(base + need_pop64(A.mask[d] & om & ((1ull << off) - 1ull)));
+                A.need[(long long)(o * A.cap + k) * A.np] = (int32_t)((long long)A.dpage[d] * A.bs + off);
+            }
+        }
+        const int cnt = (int)A.obase[(long long)o * ((long long)A.Dmax + 1) + D];
+        if (t == 0) A.cnt[(long long)o * A.cn] = (int32_t)cnt;   /* this owner's distinct count, for pack and the gather */
+        for (int k = cnt + t; k < A.cap; k += blockDim.x) A.need[(long long)(o * A.cap + k) * A.np] = -1;
+        return;
+    }
+    const long long total = (long long)A.M * (long long)A.width;
+    const int n2 = ((int)gridDim.x - A.world) * (int)blockDim.x;   /* the sl2 blocks' own stride */
+    for (long long e = (long long)(bid - A.world) * blockDim.x + t; e < total; e += n2) {
+        const int m = (int)(e / A.width), j = (int)(e % A.width);
+        const int s = A.slots[m * A.ss + j * A.sc];
+        int32_t* dst = A.sl2 + m * A.s0 + j * A.s1;
+        if (s < 0) { *dst = -1; continue; }
+        if (A.pages > 0 && (long long)s >= (long long)A.pages * A.bs) { *dst = -1; continue; }   /* out of pool: a pad, as the mark passes treated it */
+        const int o = s % A.world, page = s / A.bs, off = s - page * A.bs;
+        const int d = need_page_rank(A, page);
+        if (d >= A.Dmax) { *dst = -1; continue; }   /* unreachable while the flag is clear; the guard keeps obase/mask in bounds anyway */
+        const unsigned long long om = need_owner_mask(o, A.world, A.bs);
+        const int k = (int)(A.obase[(long long)o * ((long long)A.Dmax + 1) + d] +
+                            need_pop64(A.mask[d] & om & ((1ull << off) - 1ull)));
+        *dst = (int32_t)((long long)o * A.cap + k);
+    }
+}
 } /* namespace r4d_ernie_mla */
 
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
@@ -2668,16 +3336,22 @@ int r4d_rad_ernie_mla_latent_store(const RadArgs* a, RadStream stream) {
     const RadTensor &src = a->t[0], &sm = a->t[1], &cache = a->t[2];
     const long long L = r4d_geti_or(a, "latent_dim", 0), R = r4d_geti_or(a, "rope_dim", 0), bs = r4d_geti_or(a, "block_size", 0),
                     qb = find_p(a, "quant_block") ? r4d_geti_or(a, "quant_block", 0) : 128;
+    const long long sw = r4d_geti_or(a, "split_world", 1), sr = r4d_geti_or(a, "split_rank", 0);
     const char* slay = r4d_gets(a, "kv_layout");   /* v2: fp8_ds_mla (default), i8_ds_mla, i10_ds_mla or i12_ds_mla */
     const int sfmt = !slay || !std::strcmp(slay, "fp8_ds_mla") ? 0 : !std::strcmp(slay, "i8_ds_mla") ? 2 : !std::strcmp(slay, "i10_ds_mla") ? 3 : !std::strcmp(slay, "i12_ds_mla") ? 4 : !std::strcmp(slay, "bf16_ds_mla") ? 5 : -1;
     if (sfmt < 0) return RAD_E_SHAPE;
     const int slb = sfmt == 3 ? 2 : sfmt == 4 ? 4 : sfmt == 5 ? 8 : 0;
     const long long slo = L > 0 && L <= 2048 ? latent_lo_bytes((int)L, sfmt) : 0;
     if (slb && (qb * slb) % 8) return RAD_E_SHAPE;
+    const long long rb = qb >= 1 ? L + slo + 4 * (L / qb) + 2 * R : 0;   /* qb < 1 is refused by the geometry check below; never divide by it here */
+    /* token split (libref/ref_ernie_attn.cpp orders the refusals the same way): the split parameters first, then the geometry of the
+     * split cache, then the dtype; a rank outside its world owns nothing, so it is refused rather than silently writing the whole cache. */
+    if (sw < 1 || sr < 0 || sr >= sw || bs % sw || rb % sw) return RAD_E_SHAPE;
     if (L < 1 || R < 1 || R > (1 << 20) || bs < 1 || qb < 1 || L % qb || L > 2048 || src.rank != 2 || sm.rank != 1 || cache.rank != 4 ||
         src.shape[0] < 1 || src.shape[0] > 65535 || src.shape[1] != L + R || sm.shape[0] != src.shape[0] || cache.shape[0] < 1 ||
-        cache.shape[1] != 1 || cache.shape[2] != bs || cache.shape[3] != L + slo + 4 * (L / qb) + 2 * R || !pos_strides(src) || !pos_strides(sm) ||
-        !pos_strides(cache) || cache.stride[3] != 1 || src.stride[1] != 1 || cache.shape[0] > INT32_MAX / bs)
+        cache.shape[1] != 1 || cache.shape[2] != bs || cache.shape[3] * sw != rb || !pos_strides(src) || !pos_strides(sm) ||
+        !pos_strides(cache) || cache.stride[3] != 1 || src.stride[1] != 1 || cache.shape[0] > INT32_MAX / bs ||
+        (sw > 1 && (cache.stride[2] != rb / sw || cache.stride[0] != bs * (rb / sw))))
         return RAD_E_SHAPE;
     if (src.dtype != RAD_BF16 || cache.dtype != RAD_U8 || sm.dtype != RAD_I32) return RAD_E_DTYPE;
     if (!src.data || !sm.data || !cache.data) return RAD_E_INVAL;
@@ -2700,12 +3374,249 @@ int r4d_rad_ernie_mla_latent_store(const RadArgs* a, RadStream stream) {
     P.src = (const uint16_t*)src.data; P.slots = (const int32_t*)sm.data; P.cache = (uint8_t*)cache.data;
     P.sp = src.stride[0]; P.ss = sm.stride[0]; P.cp0 = cache.stride[0]; P.cp2 = cache.stride[2];
     P.M = (int)src.shape[0]; P.L = (int)L; P.R = (int)R; P.qb = (int)qb; P.bs = (int)bs; P.pages = (int)cache.shape[0];
+    P.sw = (int)sw; P.sr = (int)sr; P.rb = rb;
     P.i8 = sfmt;
     if (sfmt == 5) {   /* DIAGNOSTIC: the identity row with a 1-ulp perturbation (libref reads the same variable) */
         const char* fe = std::getenv("RADIANCE_DIAG_ID_FLIP");
         P.flip = fe && *fe == '1' ? 1 : fe && *fe == '2' ? 2 : 0;
     }
-    R4D_KLAUNCH(R4D_KNAME(ernie_mla_latent_store_kernel), dim3((unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    /* The chained form at decode heights (r4d_chain.h): the row ernie_mla_latent_store_fp8_ds_mla is
+     * in kChained (r4d_rows.cpp). Above the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::FLAT);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mla_latent_store), dim3((unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_mla_latent_store_kernel), dim3((unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+int r4d_rad_ernie_latent_pack(const RadArgs* a, RadStream stream) {
+    using namespace r4d_ernie_mla;
+    if (!a || !a->t || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor &need = a->t[0], &cache = a->t[1], &send = a->t[2];
+    /* lp_cnt is optional (the fourth operand): present, only this rank's first lp_cnt[rank] rows are written. */
+    const RadTensor* cnt = r4d_opt(a, 3);
+    const long long world = r4d_geti_or(a, "world", 0), rank = r4d_geti_or(a, "rank", 0), bs = r4d_geti_or(a, "block_size", 0);
+    /* geometry / dtype, in libref's order (ref_ernie_latent_split.cpp:98-117) */
+    if (world < 1 || rank < 0 || rank >= world || bs < 1 || bs % world != 0 || need.rank != 1 || cache.rank != 4 || send.rank != 2)
+        return RAD_E_SHAPE;
+    if (need.shape[0] % world != 0) return RAD_E_SHAPE;
+    const long long cap = need.shape[0] / world;
+    const long long pages = cache.shape[0], Rw = cache.shape[3];
+    if (cap < 1 || pages < 1 || Rw < 1 || cache.shape[1] != 1 || cache.shape[2] != bs || send.shape[0] != cap)
+        return RAD_E_SHAPE;
+    const long long R = send.shape[1];
+    if (R != Rw * world) return RAD_E_SHAPE;
+    if (!pos_strides(need) || !pos_strides(cache) || !pos_strides(send) || cache.stride[3] != 1 || cache.stride[2] != Rw ||
+        cache.stride[0] != bs * Rw || send.stride[1] != 1)
+        return RAD_E_SHAPE;
+    if (need.dtype != RAD_I32 || cache.dtype != RAD_U8 || send.dtype != RAD_U8) return RAD_E_DTYPE;
+    if (!need.data || !cache.data || !send.data) return RAD_E_INVAL;
+    if (cnt && (cnt->rank != 1 || cnt->dtype != RAD_I32 || cnt->shape[0] != world || cnt->stride[0] != 1))   /* the kernel reads lp_cnt[rank]: unit stride only */
+        return RAD_E_SHAPE;
+    if (cnt && !cnt->data) return RAD_E_INVAL;   /* present but unbound: refused, as the all_gather's counts are */
+    /* the kernel's fields are int: a geometry past them is refused (libref, 64-bit, has no such limit; no real pool comes near it) */
+    if (pages > INT32_MAX || cap > INT32_MAX || R > INT32_MAX || world * cap > INT32_MAX) return RAD_E_SHAPE;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    /* where the operands are host memory (host builds, the emulator) refuse as libref does, before any store; a card build compiles this out and the kernel latches instead */
+    if (r4d_mla_scan_on()) {
+        const long long slots = pages * bs;
+        long long kc = cap;   /* only the counted rows are validated, as the kernel and libref do */
+        if (cnt) { const long long v = ((const int32_t*)cnt->data)[rank]; kc = v < 0 ? 0 : (v < cap ? v : cap); }
+        for (long long k = 0; k < kc; ++k) {
+            const long long s = ((const int32_t*)need.data)[(rank * cap + k) * need.stride[0]];
+            if (s < -1 || s >= slots || (s >= 0 && s % world != rank)) return RAD_E_SHAPE;
+        }
+    }
+#endif
+    R4D_ARGS(LatentPackArgs, P);
+    R4D_VC_ALWAYS(P, r4d_verdict::kFamMla);   /* always on: a refused row leaves stale bytes the all_gather would read (see the kernel's comment) */
+    P.need = (const int32_t*)need.data; P.cache = (const uint8_t*)cache.data; P.send = (uint8_t*)send.data;
+    P.lp_cnt = cnt ? (const int32_t*)cnt->data : nullptr;
+    P.np = need.stride[0]; P.cp0 = cache.stride[0]; P.sp = send.stride[0];
+    P.cap = (int)cap; P.R = (int)R; P.bs = (int)bs; P.world = (int)world; P.rank = (int)rank; P.pages = (int)pages;
+    R4D_KLAUNCH(R4D_KNAME(ernie_latent_pack_kernel), dim3((unsigned)cap), dim3(256), (hipStream_t)stream, P);
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ---------------------------------------------------------------- ernie_latent_need: the host side
+ *
+ * The scratch layout, from the geometry alone. The same function sizes the arena at declare (the scratch hook, params only) and lays
+ * it out at launch (the launcher, the launch's own M), so the two cannot disagree. Every part is 256-byte aligned:
+ *   pbits  NW u32               the page bitmap, one bit per page id in [0, 2^31 / bs)
+ *   wpre   NW u32               the exclusive popcount prefix of pbits
+ *   mask   Dmax u64             the offsets of each dense page
+ *   dpage  Dmax u32             dense page -> page id
+ *   obase  world * (Dmax + 1) u32   the per-owner exclusive prefix over the dense pages
+ *   flags  8 u32                [0] = D (the dense page count), [1] = the refusal bits (slot below -1, D > Dmax),
+ *                               [2] = the per-owner over-cap latch (its own word, so the owner-prefix launch's masked
+ *                               read of [1] never races the atomicOr that raises it)
+ * The bound Dmax limits the COUNT of distinct pages one launch references, never the page-id range: level 1 has a bit for every page
+ * id, so a launch naming a few high page ids (a retained prefix page) needs exactly what one naming a few low ones does. */
+struct NeedScratch { long long pbits, wpre, mask, dpage, obase, flags, total, Dmax, NW; };
+
+static inline long long need_align256(long long n) { return (n + 255) & ~255LL; }
+
+/* Dmax = min(M * width, NP, max_seqs * (ceil(max_ctx / bs) + 1)): every slot a step selects lies in a running sequence's own block
+ * table at a position below its context, so one launch cannot name more distinct pages than that; NP, the page-id count, bounds it
+ * too (D can never exceed it). max_ctx <= 0 or max_seqs <= 0 (not given, or a configured max_ctx of 0, which the scheduler replaces
+ * with max_tok where declare cannot see it: core/sched/batch.cpp) leaves the bound unknown, and the band's own entry count (capped at
+ * NP) always suffices. */
+static inline long long need_dmax(long long M, long long width, long long bs, long long max_ctx, long long max_seqs) {
+    const long long N = M * width;
+    if (bs < 1) return N;
+    /* D, the distinct-page count, can never exceed the page-id count NP (there are only NP page ids a non-negative i32 slot can
+     * name), so Dmax is capped at NP as well as the band's own entry count. For the accepted geometry (world 2/4/8, so bs >= 2)
+     * NP <= (INT32_MAX + 64) / 2 < 2^30, which bounds every kernel index (2*d, D+255, lo+chunk, cnt+t, the obase offset) well
+     * below INT32_MAX without 64-bit arithmetic in the kernels. */
+    const long long NP = ((long long)INT32_MAX + bs) / bs;
+    long long dmax = N < NP ? N : NP;
+    if (max_ctx <= 0 || max_seqs <= 0) return dmax;
+    /* more context than the band has slots for cannot name a page past the band's own: the band's bound already applies, and
+     * skipping the ceil here also keeps (max_ctx + bs - 1) from overflowing for an extreme max_ctx */
+    if (max_ctx > N * bs) return dmax;
+    const long long pages = (max_ctx + bs - 1) / bs + 1;
+    if (max_seqs > dmax / pages) return dmax;
+    const long long b = max_seqs * pages;
+    return b < dmax ? b : dmax;
+}
+
+static inline NeedScratch need_scratch_layout(long long M, long long width, long long world, long long bs,
+                                              long long max_ctx, long long max_seqs) {
+    NeedScratch s{};
+    const long long NP = ((long long)INT32_MAX + bs) / bs;   /* one page per page id a non-negative i32 slot can name; 64-bit before the add */
+    s.NW = (NP + 31) / 32;
+    s.Dmax = need_dmax(M, width, bs, max_ctx, max_seqs);
+    s.pbits = 0;
+    s.wpre = need_align256(4 * s.NW);
+    s.mask = s.wpre + need_align256(4 * s.NW);
+    s.dpage = s.mask + need_align256(8 * s.Dmax);
+    s.obase = s.dpage + need_align256(4 * s.Dmax);
+    s.flags = s.obase + need_align256(4 * world * (s.Dmax + 1));
+    s.total = s.flags + 256;
+    return s;
+}
+
+/* The grid of a grid-stride pass over `total` entries: at most `cap` blocks of 256 threads, at least one. */
+static inline unsigned need_blocks(long long total, unsigned cap) {
+    const long long b = (total + 255) / 256;
+    if (b < 1) return 1;
+    return b > (long long)cap ? cap : (unsigned)b;
+}
+
+/* Bytes of scratch (RadScratchFn) for the largest M of the band: the two-level bitmap. Called at declare with the params and no
+ * tensors, so it reads nothing but them. A geometry the launcher refuses (world not 2/4/8, no block_size, one outside [1, 64], or
+ * one that is not a multiple of world) has no scratch: 0, and the launcher refuses the launch. */
+extern "C" int64_t r4d_rad_ernie_latent_need_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const long long M = r4d_geti_or(a, "M", 0), width = r4d_geti_or(a, "width", 0), world = r4d_geti_or(a, "world", 0),
+                    bs = r4d_geti_or(a, "block_size", 0), max_ctx = r4d_geti_or(a, "max_ctx", 0),
+                    max_seqs = r4d_geti_or(a, "max_seqs", 0);
+    if (M < 1 || width < 1 || (world != 2 && world != 4 && world != 8) || bs < 1 || bs > 64 || bs % world) return 0;
+    if (M > INT32_MAX / width || world > INT32_MAX / 4) return 0;
+    return need_scratch_layout(M, width, world, bs, max_ctx, max_seqs).total;
+}
+
+extern "C" int r4d_rad_ernie_latent_need(const RadArgs* a, RadStream stream) {
+    using namespace r4d_ernie_mla;
+    if (!a || !a->t || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor &slots = a->t[0], &need = a->t[1], &sl2 = a->t[2], &cnt = a->t[3];
+    const long long width = r4d_geti_or(a, "width", 0), world = r4d_geti_or(a, "world", 0);
+    /* geometry / dtype, in libref's order (ref_ernie_latent_split.cpp:52-66), then the device's own contract (see the ACCEPTED
+     * GEOMETRY note below): world must be 2, 4 or 8, block_size in [1, 64] and a multiple of world. */
+    if (width < 1 || (world != 2 && world != 4 && world != 8) || slots.rank != 2 || need.rank != 1 || sl2.rank != 2)
+        return RAD_E_SHAPE;
+    const long long M = slots.shape[0];
+    if (M < 1 || slots.shape[1] != width || need.shape[0] % world != 0 || sl2.shape[0] != M || sl2.shape[1] != width)
+        return RAD_E_SHAPE;
+    const long long cap = need.shape[0] / world;
+    if (cap < 1) return RAD_E_SHAPE;
+    /* the device kernel's params: block_size is now REQUIRED (the schema carries it as P_INT), max_ctx / max_seqs are optional (absent = 0) */
+    const long long bs = r4d_geti_or(a, "block_size", 0), max_ctx = r4d_geti_or(a, "max_ctx", 0),
+                    max_seqs = r4d_geti_or(a, "max_seqs", 0);
+    if (bs < 0 || (bs > 0 && bs % world != 0) || max_ctx < 0 || max_seqs < 0) return RAD_E_SHAPE;
+    if (!pos_strides(slots) || !pos_strides(need) || !pos_strides(sl2) || !pos_strides(cnt)) return RAD_E_SHAPE;
+    if (slots.dtype != RAD_I32 || need.dtype != RAD_I32 || sl2.dtype != RAD_I32 || cnt.dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (!slots.data || !need.data || !sl2.data || !cnt.data) return RAD_E_INVAL;
+    if (cnt.rank != 1 || cnt.shape[0] != world) return RAD_E_SHAPE;
+    /* The optional fifth operand `cache` (this layer's kv_latent [pages, 1, bs, Rb]): only shape[0] is read, as the pool page
+     * count `pages`. Present, the level-1 bitmap the passes touch shrinks to NWe = ceil(pages/32) words (the scratch stays
+     * declared at the worst case NW, so the hook is unchanged), and a slot at or past pages*bs is a pad. Absent, NWe = NW and the
+     * behaviour is byte-identical to before. NWe is clamped to NW: a slot is i32, so every page id it can name is < NP and within
+     * the declared bitmap whatever the pool's true size. */
+    const RadTensor* cache = r4d_opt(a, 4);
+    long long pages = 0;
+    if (cache) {
+        if (cache->rank < 1 || cache->shape[0] < 1 || !cache->data) return RAD_E_SHAPE;
+        pages = cache->shape[0];
+        /* no i32 slot names a page at or past INT32_MAX, so a larger pool is the same as INT32_MAX: clamping keeps every
+         * product below (pages + 31, pages * bs) far from overflow */
+        if (pages > (long long)INT32_MAX) pages = (long long)INT32_MAX;
+    }
+    /* ACCEPTED GEOMETRY (the device's own contract, past libref's): world in {2, 4, 8}; block_size in [1, 64] and a multiple of
+     * world (block_size is what splits a slot into page and offset, and the offset mask is one u64, so 64 is the model's max); the
+     * kernel's fields are int, so a band or segment past them is refused (libref, 64-bit, has no such limit; no real band comes near
+     * it). With world >= 2 and bs a multiple of it, bs >= 2, so Dmax <= NP = ceil(INT32_MAX / bs) < 2^30 (need_dmax): every kernel
+     * index -- 2*d, (D+255)>>8, lo+chunk, d+=blockDim.x, cnt+t, k+=blockDim.x, the obase offset -- stays well below INT32_MAX, which
+     * is why the world = 1 / bs = 1 overflow paths cannot arise here. */
+    if (bs < 1 || bs > 64) return RAD_E_SHAPE;
+    if (M > INT32_MAX / width || cap > INT32_MAX || world * cap > INT32_MAX) return RAD_E_SHAPE;
+    const NeedScratch L = need_scratch_layout(M, width, world, bs, max_ctx, max_seqs);
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    /* where the operands are host memory (host builds, the emulator) refuse as libref does, before any store; a card build compiles this out and the kernel latches instead */
+    if (r4d_mla_scan_on()) {
+        /* a refusal still defines lp_cnt: 0, the value the device scatter writes on its own latch, so a
+         * consumer that reads it anyway (pack, the gather) moves nothing. need and sl2 keep their pre-fill. */
+        auto zero_cnt = [&]() { for (long long o = 0; o < world; ++o) ((int32_t*)cnt.data)[o * cnt.stride[0]] = 0; };
+        const int32_t* sp = (const int32_t*)slots.data;
+        std::vector<int32_t> v;
+        v.reserve((size_t)(M * width));
+        for (long long m = 0; m < M; ++m)
+            for (long long j = 0; j < width; ++j) {
+                const int s = sp[m * slots.stride[0] + j * slots.stride[1]];
+                if (s < -1) { zero_cnt(); return RAD_E_SHAPE; }   /* libref's refusal, before any store */
+                if (s >= 0 && !(pages > 0 && (long long)s >= pages * bs)) v.push_back(s);   /* a slot past the pool is a pad when the cache names it */
+            }
+        /* sorted, the distinct pages and each owner's distinct slots are one pass: no bitmap, no per-launch allocation of one */
+        std::sort(v.begin(), v.end());
+        long long D = 0;
+        std::vector<long long> cntv((size_t)world, 0);
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i == 0 || v[i] / bs != v[i - 1] / bs) ++D;
+            if (i == 0 || v[i] != v[i - 1]) ++cntv[(size_t)(v[i] % world)];
+        }
+        if (D > L.Dmax) { zero_cnt(); return RAD_E_SHAPE; }   /* the device's own bound: libref has no scratch and does not refuse this one */
+        for (long long o = 0; o < world; ++o)
+            if (cntv[(size_t)o] > cap) { zero_cnt(); return RAD_E_SHAPE; }   /* more distinct slots than the segment holds */
+    }
+#endif
+    if (!a->scratch || a->scratch_bytes < L.total) return RAD_E_SCRATCH;   /* the arena the hook sized at declare */
+    R4D_ARGS(LatentNeedArgs, P);
+    R4D_VC_ALWAYS(P, r4d_verdict::kFamMla);   /* always on: a refused launch leaves both outputs as they were (see the kernel's comment) */
+    P.slots = (const int32_t*)slots.data; P.need = (int32_t*)need.data; P.sl2 = (int32_t*)sl2.data;
+    P.cnt = (int32_t*)cnt.data; P.cn = cnt.stride[0];
+    P.ss = slots.stride[0]; P.sc = slots.stride[1]; P.np = need.stride[0]; P.s0 = sl2.stride[0]; P.s1 = sl2.stride[1];
+    P.M = (int)M; P.width = (int)width; P.world = (int)world; P.bs = (int)bs; P.cap = (int)cap;
+    P.Dmax = (int)L.Dmax; P.NW = (int)L.NW;
+    /* NWe: the level-1 words the passes touch. With the cache operand, ceil(pages/32), clamped to the declared NW; else NW. */
+    P.NWe = pages > 0 ? (int)(((pages + 31) / 32) > L.NW ? L.NW : ((pages + 31) / 32)) : (int)L.NW;
+    /* pages past INT32_MAX cannot be named by any i32 slot (s <= INT32_MAX < pages*bs), so the pad rule can never fire: 0 disables
+     * it, which is the correct behaviour and keeps the int field in range. */
+    P.pages = pages > INT32_MAX ? 0 : (int)pages;
+    P.pbits = (unsigned*)((char*)a->scratch + L.pbits);
+    P.wpre = (unsigned*)((char*)a->scratch + L.wpre);
+    P.mask = (unsigned long long*)((char*)a->scratch + L.mask);
+    P.dpage = (unsigned*)((char*)a->scratch + L.dpage);
+    P.obase = (unsigned*)((char*)a->scratch + L.obase);
+    P.flags = (unsigned*)((char*)a->scratch + L.flags);
+    const unsigned g2 = need_blocks(M * width, 2048);
+    R4D_KLAUNCH(R4D_KNAME(ernie_latent_need_clear_kernel), dim3(512), dim3(256), (hipStream_t)stream, P);
+    R4D_KLAUNCH(R4D_KNAME(ernie_latent_need_mark_pages_kernel), dim3(g2), dim3(256), (hipStream_t)stream, P);
+    R4D_KLAUNCH(R4D_KNAME(ernie_latent_need_word_prefix_kernel), dim3(1), dim3(256), (hipStream_t)stream, P);
+    R4D_KLAUNCH(R4D_KNAME(ernie_latent_need_mark_offsets_kernel), dim3(g2), dim3(256), (hipStream_t)stream, P);
+    R4D_KLAUNCH(R4D_KNAME(ernie_latent_need_owner_prefix_kernel), dim3((unsigned)world), dim3(256), (hipStream_t)stream, P);
+    R4D_KLAUNCH(R4D_KNAME(ernie_latent_need_scatter_kernel), dim3((unsigned)world + g2), dim3(256), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

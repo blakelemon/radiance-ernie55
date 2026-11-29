@@ -8,6 +8,7 @@
 #include "r4d_common.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_launch.h"
+#include "r4d_chain.h"
 #include "r4d_ernie_pins.h"
 #include <climits>
 #include <cstdint>
@@ -25,9 +26,13 @@ __device__ const uint8_t* entry(const void* p, long step, int e) {
     return step ? (const uint8_t*)p + step * e : ((const uint8_t* const*)p)[e];
 }
 /* The legacy dense form: a block per 16 rows by 64 columns, the operands staged through LDS a
- * dword at a time, so it serves any row pitch and alignment. */
-__global__ void fp8_f32scale(const uint8_t* a, const float* as, const uint8_t* w, const float* ws,
-                             uint16_t* y, Meta m) {
+ * dword at a time, so it serves any row pitch and alignment.
+ *
+ * The body is shared by the plain and chained entries below and holds nothing chain-related: the
+ * chained entry brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h), so every
+ * block reaches the completion exactly once whatever the body does. */
+__device__ __forceinline__ void fp8_f32scale_body(
+    const uint8_t* a, const float* as, const uint8_t* w, const float* ws, uint16_t* y, Meta m) {
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n0 = blockIdx.x * 64;
     __shared__ uint8_t qa[16 * 136], wb[64 * 136];
     __shared__ int source[16];
@@ -75,6 +80,19 @@ __global__ void fp8_f32scale(const uint8_t* a, const float* as, const uint8_t* w
         const int r = first + (lane >> 4) * 8 + j, c = n0 + wave * 16 + (lane & 15);
         if (r < end) y[(long)r * m.yr + c] = f32_to_bf16(acc[j]);
     }
+}
+
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: wait, body, completion, with nothing chain-related in the body. */
+__global__ void fp8_f32scale(const uint8_t* a, const float* as, const uint8_t* w, const float* ws,
+                             uint16_t* y, Meta m) {
+    fp8_f32scale_body(a, as, w, ws, y, m);
+}
+__global__ void r4dchain_fp8_f32scale(const uint8_t* a, const float* as, const uint8_t* w,
+                                      const float* ws, uint16_t* y, Meta m) {
+    r4d_chain_wait();
+    fp8_f32scale_body(a, as, w, ws, y, m);
+    r4d_chain_done();
 }
 /* The grouped form expert-major: a block per (column span, expert) takes every row of its
  * expert in 16-row tiles, so an expert slice is read from memory once however its rows fall in
@@ -398,9 +416,12 @@ __global__ __launch_bounds__(128) void fp8_f32scale_small(const uint8_t* a, cons
 // then every wave folds a share of the outputs, adding the round's products in block order to the
 // output's running sum, which lives in LDS between rounds. The block's activation scales are
 // staged in LDS when they fit (`stage`).
+// The body is shared by the plain and chained entries below and holds nothing chain-related: the
+// chained entry brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h).
 template <int R, int C>
-__global__ void fp8_f32scale_decode(const uint8_t* a, const float* as, const uint8_t* w,
-                                    const float* ws, uint16_t* y, Meta m, int stage) {
+__device__ __forceinline__ void fp8_f32scale_decode_body(
+    const uint8_t* a, const float* as, const uint8_t* w, const float* ws, uint16_t* y, Meta m,
+    int stage) {
     constexpr int SL = R * C * 8;
     R4D_DYN_LDS(float, lds);
     const int lane = threadIdx.x & 31, s = threadIdx.x >> 5, S = blockDim.x >> 5, h = lane >> 4;
@@ -486,6 +507,19 @@ __global__ void fp8_f32scale_decode(const uint8_t* a, const float* as, const uin
         if (r < m.T)
             y[(long)r * m.yr + c0 + c * 16 + (lane & 15)] = f32_to_bf16(sums[slot * 32 + lane]);
     }
+}
+
+template <int R, int C>
+__global__ void fp8_f32scale_decode(const uint8_t* a, const float* as, const uint8_t* w,
+                                    const float* ws, uint16_t* y, Meta m, int stage) {
+    fp8_f32scale_decode_body<R, C>(a, as, w, ws, y, m, stage);
+}
+template <int R, int C>
+__global__ void r4dchain_fp8_f32scale_decode(const uint8_t* a, const float* as, const uint8_t* w,
+                                             const float* ws, uint16_t* y, Meta m, int stage) {
+    r4d_chain_wait();
+    fp8_f32scale_decode_body<R, C>(a, as, w, ws, y, m, stage);
+    r4d_chain_done();
 }
 
 // Fast prefill: 8-wave (256-thread) uint4-vectorized FP8 WMMA kernel over canonical row-major
@@ -710,8 +744,11 @@ __device__ __forceinline__ float f8_dot16_stream(const uint4& w_packed, const ui
 }
 
 // fp8a8f32 decode M == 1: E4M3 activation + F32 a_scale x E4M3 weight + F32 b_scale -> BF16.
+//
+// The body is shared by the plain and chained entries below and holds nothing chain-related: the
+// chained entry brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h).
 template <uint32_t RB, uint32_t WAVES>
-__global__ __launch_bounds__(WAVES * 32) void fp8a8_f32scale_m1(
+__device__ __forceinline__ void fp8a8_f32scale_m1_body(
     const uint8_t* __restrict__ a, const float* __restrict__ as,
     const uint8_t* __restrict__ w, const float* __restrict__ ws,
     uint16_t* __restrict__ y, Meta m) {
@@ -781,9 +818,27 @@ __global__ __launch_bounds__(WAVES * 32) void fp8a8_f32scale_m1(
     }
 }
 
-// fp8a8f32 decode M = 2..8: reads weights once across all MT tokens.
+template <uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void fp8a8_f32scale_m1(
+    const uint8_t* __restrict__ a, const float* __restrict__ as,
+    const uint8_t* __restrict__ w, const float* __restrict__ ws,
+    uint16_t* __restrict__ y, Meta m) {
+    fp8a8_f32scale_m1_body<RB, WAVES>(a, as, w, ws, y, m);
+}
+template <uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void r4dchain_fp8a8_f32scale_m1(
+    const uint8_t* __restrict__ a, const float* __restrict__ as,
+    const uint8_t* __restrict__ w, const float* __restrict__ ws,
+    uint16_t* __restrict__ y, Meta m) {
+    r4d_chain_wait();
+    fp8a8_f32scale_m1_body<RB, WAVES>(a, as, w, ws, y, m);
+    r4d_chain_done();
+}
+
+// fp8a8f32 decode M = 2..8: reads weights once across all MT tokens. The body is shared by the
+// plain and chained entries below and holds nothing chain-related (r4d_chain.h).
 template <uint32_t MT, uint32_t RB, uint32_t WAVES>
-__global__ __launch_bounds__(WAVES * 32) void fp8a8_f32scale_mt(
+__device__ __forceinline__ void fp8a8_f32scale_mt_body(
     const uint8_t* __restrict__ a, const float* __restrict__ as,
     const uint8_t* __restrict__ w, const float* __restrict__ ws,
     uint16_t* __restrict__ y, Meta m) {
@@ -911,9 +966,28 @@ __global__ __launch_bounds__(WAVES * 32) void fp8a8_f32scale_mt(
     }
 }
 
+template <uint32_t MT, uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void fp8a8_f32scale_mt(
+    const uint8_t* __restrict__ a, const float* __restrict__ as,
+    const uint8_t* __restrict__ w, const float* __restrict__ ws,
+    uint16_t* __restrict__ y, Meta m) {
+    fp8a8_f32scale_mt_body<MT, RB, WAVES>(a, as, w, ws, y, m);
+}
+template <uint32_t MT, uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void r4dchain_fp8a8_f32scale_mt(
+    const uint8_t* __restrict__ a, const float* __restrict__ as,
+    const uint8_t* __restrict__ w, const float* __restrict__ ws,
+    uint16_t* __restrict__ y, Meta m) {
+    r4d_chain_wait();
+    fp8a8_f32scale_mt_body<MT, RB, WAVES>(a, as, w, ws, y, m);
+    r4d_chain_done();
+}
+
 // fp8a16f32 M == 1: BF16 activation directly (no a_scale) x E4M3 weight + F32 b_scale -> BF16.
+// The body is shared by the plain and chained entries below and holds nothing chain-related: the
+// chained entry brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h).
 template <uint32_t RB, uint32_t WAVES>
-__global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_m1(
+__device__ __forceinline__ void fp8a16_f32scale_m1_body(
     const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
     const float* __restrict__ ws, uint16_t* __restrict__ y,
     uint32_t rows, uint32_t cols, long w_ld, long sw_ld) {
@@ -986,9 +1060,28 @@ __global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_m1(
     }
 }
 
-// K == 256: each half-wave handles a full row, with eight lanes per 128-column scale block.
 template <uint32_t RB, uint32_t WAVES>
-__global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_m1_k256(
+__global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_m1(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t rows, uint32_t cols, long w_ld, long sw_ld) {
+    fp8a16_f32scale_m1_body<RB, WAVES>(a, w, ws, y, rows, cols, w_ld, sw_ld);
+}
+template <uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void r4dchain_fp8a16_f32scale_m1(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t rows, uint32_t cols, long w_ld, long sw_ld) {
+    r4d_chain_wait();
+    fp8a16_f32scale_m1_body<RB, WAVES>(a, w, ws, y, rows, cols, w_ld, sw_ld);
+    r4d_chain_done();
+}
+
+// K == 256: each half-wave handles a full row, with eight lanes per 128-column scale block.
+// The body is shared by the two entries below and holds nothing chain-related: the chained entry
+// brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h).
+template <uint32_t RB, uint32_t WAVES>
+__device__ __forceinline__ void fp8a16_f32scale_m1_k256_body(
     const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
     const float* __restrict__ ws, uint16_t* __restrict__ y,
     uint32_t rows, long w_ld, long sw_ld) {
@@ -1015,9 +1108,27 @@ __global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_m1_k256(
     }
 }
 
-// fp8a16f32 M = 2..8: reads weights once across all MT tokens, supports pitched a/b/y.
+template <uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_m1_k256(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t rows, long w_ld, long sw_ld) {
+    fp8a16_f32scale_m1_k256_body<RB, WAVES>(a, w, ws, y, rows, w_ld, sw_ld);
+}
+template <uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void r4dchain_fp8a16_f32scale_m1_k256(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t rows, long w_ld, long sw_ld) {
+    r4d_chain_wait();
+    fp8a16_f32scale_m1_k256_body<RB, WAVES>(a, w, ws, y, rows, w_ld, sw_ld);
+    r4d_chain_done();
+}
+
+// fp8a16f32 M = 2..8: reads weights once across all MT tokens, supports pitched a/b/y. The body is
+// shared by the two entries below and holds nothing chain-related (r4d_chain.h).
 template <uint32_t MT, uint32_t RB, uint32_t WAVES>
-__global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_mt(
+__device__ __forceinline__ void fp8a16_f32scale_mt_body(
     const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
     const float* __restrict__ ws, uint16_t* __restrict__ y,
     uint32_t rows, uint32_t cols, long a_ld, long w_ld, long sw_ld, long y_ld) {
@@ -1151,8 +1262,31 @@ __global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_mt(
     }
 }
 
+template <uint32_t MT, uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void fp8a16_f32scale_mt(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t rows, uint32_t cols, long a_ld, long w_ld, long sw_ld, long y_ld) {
+    fp8a16_f32scale_mt_body<MT, RB, WAVES>(a, w, ws, y, rows, cols, a_ld, w_ld, sw_ld, y_ld);
+}
+template <uint32_t MT, uint32_t RB, uint32_t WAVES>
+__global__ __launch_bounds__(WAVES * 32) void r4dchain_fp8a16_f32scale_mt(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t rows, uint32_t cols, long a_ld, long w_ld, long sw_ld, long y_ld) {
+    r4d_chain_wait();
+    fp8a16_f32scale_mt_body<MT, RB, WAVES>(a, w, ws, y, rows, cols, a_ld, w_ld, sw_ld, y_ld);
+    r4d_chain_done();
+}
+
 // Fallback for fp8a16f32 when base pointers or row pitches are not 16-byte aligned.
-__global__ __launch_bounds__(128) void fp8a16_f32scale_fallback(
+//
+// The body is shared by the two entries below and holds nothing chain-related: the chained entry
+// brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h), so a wave past the rows
+// that returns from the body still reconverges at the completion in the entry. The body has no
+// block barrier after that return (r4d_wave_sum is a wave shuffle), so the wave-divergent return is
+// the plain kernel's own property and is unchanged here.
+__device__ __forceinline__ void fp8a16_f32scale_fallback_body(
     const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
     const float* __restrict__ ws, uint16_t* __restrict__ y,
     uint32_t M, uint32_t rows, uint32_t cols, long a_ld, long w_ld, long sw_ld, long y_ld) {
@@ -1175,32 +1309,53 @@ __global__ __launch_bounds__(128) void fp8a16_f32scale_fallback(
     }
 }
 
+__global__ __launch_bounds__(128) void fp8a16_f32scale_fallback(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t rows, uint32_t cols, long a_ld, long w_ld, long sw_ld, long y_ld) {
+    fp8a16_f32scale_fallback_body(a, w, ws, y, M, rows, cols, a_ld, w_ld, sw_ld, y_ld);
+}
+__global__ __launch_bounds__(128) void r4dchain_fp8a16_f32scale_fallback(
+    const uint16_t* __restrict__ a, const uint8_t* __restrict__ w,
+    const float* __restrict__ ws, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t rows, uint32_t cols, long a_ld, long w_ld, long sw_ld, long y_ld) {
+    r4d_chain_wait();
+    fp8a16_f32scale_fallback_body(a, w, ws, y, M, rows, cols, a_ld, w_ld, sw_ld, y_ld);
+    r4d_chain_done();
+}
+
 constexpr int kLdsCap = 64 * 1024;
 long decode_lds(int R, int S, int C, long KB, bool stage) {
     return ((long)S * R * C * 8 * 32 + (long)R * C * 8 * 32 + (stage ? (long)R * 16 * KB : 0)) * 4;
 }
 
+/* `chain`: the chained form of whichever kernel the geometry picks (r4d_chain.h), at decode
+ * heights only -- every form below is one launch per op, so the row gemm_fp8a8_f32scale can
+ * answer for all of them. */
 int dense_mvm_fp8a8(RadStream stream, const uint8_t* xa, const float* xsa, const uint8_t* wa,
-                    const float* wsa, uint16_t* ya, const Meta& m) {
+                    const float* wsa, uint16_t* ya, const Meta& m, bool chain) {
     constexpr uint32_t W = 4u;
     const uint32_t N = (uint32_t)m.N;
     if (m.T == 1) {
         const uint32_t rb = N <= 512u ? 1u : (N <= 1536u ? 2u : 4u);
         const uint32_t blocks = min(2048u, (N + W * rb - 1u) / (W * rb));
-        if (rb == 4u)
-            return R4D_EMIT(stream, (fp8a8_f32scale_m1<4u, W>), dim3(blocks), dim3(W * 32u), 0,
-                            xa, xsa, wa, wsa, ya, m);
-        if (rb == 2u)
-            return R4D_EMIT(stream, (fp8a8_f32scale_m1<2u, W>), dim3(blocks), dim3(W * 32u), 0,
-                            xa, xsa, wa, wsa, ya, m);
-        return R4D_EMIT(stream, (fp8a8_f32scale_m1<1u, W>), dim3(blocks), dim3(W * 32u), 0,
-                        xa, xsa, wa, wsa, ya, m);
+#define F8A8_M1(RBV)                                                                               \
+    (chain ? R4D_EMIT(stream, (r4dchain_fp8a8_f32scale_m1<RBV, W>), dim3(blocks), dim3(W * 32u),  \
+                      0, xa, xsa, wa, wsa, ya, m)                                                   \
+          : R4D_EMIT(stream, (fp8a8_f32scale_m1<RBV, W>), dim3(blocks), dim3(W * 32u), 0, xa, xsa, \
+                     wa, wsa, ya, m))
+        if (rb == 4u) return F8A8_M1(4u);
+        if (rb == 2u) return F8A8_M1(2u);
+        return F8A8_M1(1u);
+#undef F8A8_M1
     }
     const uint32_t rb = N <= 512u ? 1u : 2u;
     const uint32_t blocks = min(2048u, (N + W * rb - 1u) / (W * rb));
 #define F8A8_MT_RB(NM, RBV)                                                                        \
-    R4D_EMIT(stream, (fp8a8_f32scale_mt<NM, RBV, W>), dim3(blocks), dim3(W * 32u), 0, xa, xsa, wa, \
-             wsa, ya, m)
+    (chain ? R4D_EMIT(stream, (r4dchain_fp8a8_f32scale_mt<NM, RBV, W>), dim3(blocks),              \
+                      dim3(W * 32u), 0, xa, xsa, wa, wsa, ya, m)                                   \
+          : R4D_EMIT(stream, (fp8a8_f32scale_mt<NM, RBV, W>), dim3(blocks), dim3(W * 32u), 0, xa,  \
+                     xsa, wa, wsa, ya, m))
 #define F8A8_MT(NM) (rb == 2u ? F8A8_MT_RB(NM, 2u) : F8A8_MT_RB(NM, 1u))
     switch (m.T) {
         case 2: return F8A8_MT(2u);
@@ -1217,7 +1372,8 @@ int dense_mvm_fp8a8(RadStream stream, const uint8_t* xa, const float* xsa, const
 }
 
 int dense_fast(RadStream stream, const RadTensor& x, const RadTensor& xs, const RadTensor& w,
-               const RadTensor& ws, const RadTensor& y, const Meta& m, long long declared_mvm_max, bool* done) {
+               const RadTensor& ws, const RadTensor& y, const Meta& m, long long declared_mvm_max,
+               bool* done, bool chain) {
     *done = false;
     if (m.wr % 16 || m.ar % 16 ||
         (reinterpret_cast<uintptr_t>(x.data) | reinterpret_cast<uintptr_t>(w.data)) % 16)
@@ -1233,7 +1389,7 @@ int dense_fast(RadStream stream, const RadTensor& x, const RadTensor& xs, const 
     const int mvm_max = r4d_ernie::pin::f8a8_mvm_bound(declared_mvm_max, generic_mvm_max);
     if (r4d_ernie::pin::f8a8_mvm((int)m.T, mvm_max)) {
         *done = true;
-        return dense_mvm_fp8a8(stream, xa, xsa, wa, wsa, ya, m);
+        return dense_mvm_fp8a8(stream, xa, xsa, wa, wsa, ya, m, chain);
     }
 
     // Fast prefill path: 8-wave 128x128 or 64x128 uint4-vectorized FP8 WMMA.
@@ -1264,10 +1420,15 @@ int dense_fast(RadStream stream, const RadTensor& x, const RadTensor& xs, const 
     *done = true;
     const dim3 grid(m.N / (16 * c), (unsigned)((m.T + 15) / 16)), block(32 * s);
     if (c == 2)
-        return R4D_EMIT(stream, (fp8_f32scale_decode<1, 2>), grid, block, (uint32_t)lds, xa, xsa,
-                        wa, wsa, ya, m, stage);
-    return R4D_EMIT(stream, (fp8_f32scale_decode<1, 1>), grid, block, (uint32_t)lds, xa, xsa, wa,
-                    wsa, ya, m, stage);
+        return chain
+                   ? R4D_EMIT(stream, (r4dchain_fp8_f32scale_decode<1, 2>), grid, block,
+                              (uint32_t)lds, xa, xsa, wa, wsa, ya, m, stage)
+                   : R4D_EMIT(stream, (fp8_f32scale_decode<1, 2>), grid, block, (uint32_t)lds, xa,
+                              xsa, wa, wsa, ya, m, stage);
+    return chain ? R4D_EMIT(stream, (r4dchain_fp8_f32scale_decode<1, 1>), grid, block,
+                            (uint32_t)lds, xa, xsa, wa, wsa, ya, m, stage)
+                 : R4D_EMIT(stream, (fp8_f32scale_decode<1, 1>), grid, block, (uint32_t)lds, xa, xsa,
+                            wa, wsa, ya, m, stage);
 }
 
 int dense_a16(const RadArgs* a, RadStream stream) {
@@ -1307,11 +1468,18 @@ int dense_a16(const RadArgs* a, RadStream stream) {
 
     const bool aligned16 = r4d_aligned(x.data, 16) && r4d_aligned(w.data, 16) &&
                            (a_ld % 8 == 0) && (w_ld % 16 == 0);
+    /* The chained form at decode heights (r4d_chain.h): the row gemm_fp8a16_f32scale is in kChained
+     * (r4d_rows.cpp), and every form below is one launch, so whichever the geometry picks chains. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::GEMM_FP8);
     if (!aligned16) {
         const uint32_t blocks = (uint32_t)((N + 3) / 4);
-        return R4D_EMIT(stream, fp8a16_f32scale_fallback, dim3(blocks), dim3(128), 0, xa, wa, wsa,
-                        ya, (uint32_t)M, (uint32_t)N, (uint32_t)K, (long)a_ld, (long)w_ld,
-                        (long)sw_ld, (long)y_ld);
+        return chain
+                   ? R4D_EMIT(stream, r4dchain_fp8a16_f32scale_fallback, dim3(blocks), dim3(128), 0,
+                              xa, wa, wsa, ya, (uint32_t)M, (uint32_t)N, (uint32_t)K, (long)a_ld,
+                              (long)w_ld, (long)sw_ld, (long)y_ld)
+                   : R4D_EMIT(stream, fp8a16_f32scale_fallback, dim3(blocks), dim3(128), 0, xa, wa,
+                              wsa, ya, (uint32_t)M, (uint32_t)N, (uint32_t)K, (long)a_ld,
+                              (long)w_ld, (long)sw_ld, (long)y_ld);
     }
 
     constexpr uint32_t W = 4u;
@@ -1321,25 +1489,34 @@ int dense_a16(const RadArgs* a, RadStream stream) {
         if (cols == 256u) {
             constexpr uint32_t rb = 4u;
             const uint32_t blocks = min(2048u, (rows + W * rb - 1u) / (W * rb));
-            return R4D_EMIT(stream, (fp8a16_f32scale_m1_k256<rb, W>), dim3(blocks), dim3(W * 32u), 0,
-                            xa, wa, wsa, ya, rows, (long)w_ld, (long)sw_ld);
+            return chain
+                       ? R4D_EMIT(stream, (r4dchain_fp8a16_f32scale_m1_k256<rb, W>), dim3(blocks),
+                                  dim3(W * 32u), 0, xa, wa, wsa, ya, rows, (long)w_ld,
+                                  (long)sw_ld)
+                       : R4D_EMIT(stream, (fp8a16_f32scale_m1_k256<rb, W>), dim3(blocks),
+                                  dim3(W * 32u), 0, xa, wa, wsa, ya, rows, (long)w_ld,
+                                  (long)sw_ld);
         }
         const uint32_t rb = rows <= 512u ? 1u : (rows <= 4096u ? 2u : 4u);
         const uint32_t blocks = min(2048u, (rows + W * rb - 1u) / (W * rb));
-        if (rb == 4u)
-            return R4D_EMIT(stream, (fp8a16_f32scale_m1<4u, W>), dim3(blocks), dim3(W * 32u), 0,
-                            xa, wa, wsa, ya, rows, cols, (long)w_ld, (long)sw_ld);
-        if (rb == 2u)
-            return R4D_EMIT(stream, (fp8a16_f32scale_m1<2u, W>), dim3(blocks), dim3(W * 32u), 0,
-                            xa, wa, wsa, ya, rows, cols, (long)w_ld, (long)sw_ld);
-        return R4D_EMIT(stream, (fp8a16_f32scale_m1<1u, W>), dim3(blocks), dim3(W * 32u), 0, xa,
-                        wa, wsa, ya, rows, cols, (long)w_ld, (long)sw_ld);
+#define F8A16_M1(RBV)                                                                              \
+    (chain ? R4D_EMIT(stream, (r4dchain_fp8a16_f32scale_m1<RBV, W>), dim3(blocks), dim3(W * 32u), \
+                      0, xa, wa, wsa, ya, rows, cols, (long)w_ld, (long)sw_ld)                      \
+          : R4D_EMIT(stream, (fp8a16_f32scale_m1<RBV, W>), dim3(blocks), dim3(W * 32u), 0, xa, wa, \
+                     wsa, ya, rows, cols, (long)w_ld, (long)sw_ld))
+        if (rb == 4u) return F8A16_M1(4u);
+        if (rb == 2u) return F8A16_M1(2u);
+        return F8A16_M1(1u);
+#undef F8A16_M1
     }
     const uint32_t rb = rows <= 512u ? 1u : 2u;
     const uint32_t blocks = min(2048u, (rows + W * rb - 1u) / (W * rb));
 #define F8A16_MT_RB(NM, RBV)                                                                       \
-    R4D_EMIT(stream, (fp8a16_f32scale_mt<NM, RBV, W>), dim3(blocks), dim3(W * 32u), 0, xa, wa,     \
-             wsa, ya, rows, cols, (long)a_ld, (long)w_ld, (long)sw_ld, (long)y_ld)
+    (chain ? R4D_EMIT(stream, (r4dchain_fp8a16_f32scale_mt<NM, RBV, W>), dim3(blocks),             \
+                      dim3(W * 32u), 0, xa, wa, wsa, ya, rows, cols, (long)a_ld, (long)w_ld,       \
+                      (long)sw_ld, (long)y_ld)                                                    \
+          : R4D_EMIT(stream, (fp8a16_f32scale_mt<NM, RBV, W>), dim3(blocks), dim3(W * 32u), 0, xa, \
+                     wa, wsa, ya, rows, cols, (long)a_ld, (long)w_ld, (long)sw_ld, (long)y_ld))
 #define F8A16_MT(NM) (rb == 2u ? F8A16_MT_RB(NM, 2u) : F8A16_MT_RB(NM, 1u))
     switch (M) {
         case 2: return F8A16_MT(2u);
@@ -1386,12 +1563,21 @@ int body(const RadArgs* a, RadStream stream, bool grouped) {
     m.K = K;
     if (!grouped) {
         if (x.shape[0] != m.T) return RAD_E_SHAPE;
+        /* The chained form at decode heights (r4d_chain.h): the rows gemm_fp8a8_f32scale and
+         * gemm_fp8a16_f32scale are in kChained (r4d_rows.cpp), so where chaining is on the engine
+         * resolves this launch with `chain` 1. Above the family's row limit (r4d_chain.h) every form stays plain. */
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(m.T, r4d_chain_family::GEMM_FP8);
         bool done = false;
-        const int rc = dense_fast(stream, x, xs, w, ws, y, m, r4d_geti_or(a, "mvm_max", -1), &done);
+        const int rc = dense_fast(stream, x, xs, w, ws, y, m, r4d_geti_or(a, "mvm_max", -1), &done,
+                                  chain);
         if (done || rc < 0) return rc;
-        return R4D_EMIT(stream, fp8_f32scale, dim3(N / 64, (m.T + 15) / 16), dim3(128), 0,
-                        (const uint8_t*)x.data, (const float*)xs.data, (const uint8_t*)w.data,
-                        (const float*)ws.data, (uint16_t*)y.data, m);
+        return chain
+                   ? R4D_EMIT(stream, r4dchain_fp8_f32scale, dim3(N / 64, (m.T + 15) / 16),
+                              dim3(128), 0, (const uint8_t*)x.data, (const float*)xs.data,
+                              (const uint8_t*)w.data, (const float*)ws.data, (uint16_t*)y.data, m)
+                   : R4D_EMIT(stream, fp8_f32scale, dim3(N / 64, (m.T + 15) / 16), dim3(128), 0,
+                              (const uint8_t*)x.data, (const float*)xs.data, (const uint8_t*)w.data,
+                              (const float*)ws.data, (uint16_t*)y.data, m);
     }
     m.experts = r4d_geti_or(a, "n_expert", 0);
     m.topk = r4d_geti_or(a, "top_k", 0);

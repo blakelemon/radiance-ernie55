@@ -5261,6 +5261,254 @@ TEST(the_adaptive_window_prices_a_step_from_measured_step_times) {
     CHECK_EQ(m2.plan_step(mu2, 1, 1), 3);
 }
 
+/* A, switch off (the default): one timed key and the prior's shape beyond it, exactly the
+ * extrapolation the controller has always made. */
+TEST(the_step_cost_extrapolates_on_the_priors_shape_with_the_fit_off) {
+    const double k = DraftController::kRowCost;
+    StepCost c(k);
+    CHECK(!c.fit());
+    for (int i = 0; i < 10; ++i) c.sample(24, 47.0);
+    CHECK_EQ(c.samples(24), (int64_t)10);
+    CHECK_EQ(c.samples(64), (int64_t)0);
+    /* 47 ms at 24 rows; 64 rows is the nearest key scaled by the shape, 1 + k (R - 1). */
+    CHECK_NEAR(c.cost(64), 47.0 * (1.0 + 63.0 * k) / (1.0 + 23.0 * k), 1e-9);
+    CHECK_NEAR(c.cost(8), 47.0 * (1.0 + 7.0 * k) / (1.0 + 23.0 * k), 1e-9);
+}
+
+/* A, switch on (StepCost::set_fit, not the environment): two timed keys and the least-squares line
+ * through them carries a row count past the nearest one; one key, a falling line and a line
+ * steeper than the prior's shape each fall back or clamp. */
+TEST(the_step_cost_extrapolates_on_a_fitted_line_with_the_fit_on) {
+    const double k = DraftController::kRowCost;
+    StepCost c(k);
+    c.set_fit(true);
+    CHECK(c.fit());
+    for (int i = 0; i < 10; ++i) { c.sample(24, 47.0); c.sample(40, 50.0); }
+    /* The line through (24, 47) and (40, 50) is 3/16 ms a row: 50 + 3/16 * 24 at 64 rows. */
+    CHECK_NEAR(c.cost(64), 50.0 + (3.0 / 16.0) * 24.0, 1e-9);
+    /* Far below the prior's ratio from the same key, which is what the fit is for. */
+    CHECK(c.cost(64) < 50.0 * (1.0 + 63.0 * k) / (1.0 + 39.0 * k));
+    /* Between two timed keys the line between them is unchanged, and a timed key is its mean. */
+    CHECK_NEAR(c.cost(40), 50.0, 1e-9);
+    CHECK_NEAR(c.cost(32), 47.0 + (50.0 - 47.0) * 8.0 / 16.0, 1e-9);
+    CHECK_NEAR(c.cost(24), 47.0, 1e-9);
+
+    /* One timed key has no line: the prior's ratio, as with the fit off. */
+    StepCost one(k);
+    one.set_fit(true);
+    for (int i = 0; i < 10; ++i) one.sample(24, 47.0);
+    CHECK_NEAR(one.cost(64), 47.0 * (1.0 + 63.0 * k) / (1.0 + 23.0 * k), 1e-9);
+
+    /* A line that falls (40 rows cheaper than 24) is clamped flat: never negative, never a step
+     * that costs less the more rows it carries. */
+    StepCost down(k);
+    down.set_fit(true);
+    for (int i = 0; i < 10; ++i) { down.sample(24, 50.0); down.sample(40, 47.0); }
+    CHECK_NEAR(down.cost(64), 47.0, 1e-9);            /* the nearest key, carried nowhere */
+    CHECK_NEAR(down.cost(8), 50.0, 1e-9);
+
+    /* A line steeper than the prior's shape is clamped to the prior's slope at the nearest key. */
+    StepCost steep(k);
+    steep.set_fit(true);
+    for (int i = 0; i < 10; ++i) { steep.sample(24, 10.0); steep.sample(40, 100.0); }
+    const double prior_slope = 100.0 * k / (1.0 + 39.0 * k);
+    CHECK_NEAR(steep.cost(64), 100.0 + prior_slope * 24.0, 1e-9);
+    CHECK(steep.cost(64) < 100.0 + (90.0 / 16.0) * 24.0);   /* the fitted line would be steeper */
+
+    /* The fit is per StepCost: the controller's plain step keeps its own. */
+    StepCost plain(k);
+    CHECK(!plain.fit());
+}
+
+/* A, fit on, extrapolating BELOW the measured range on a positive slope (the `hi` branch of
+ * StepCost::cost): the nearest key carries the fitted line down to a row count under both keys.
+ * The line through (40, 50) and (64, 54.5) is 4.5/24 ms a row; the prior's slope at the 40-row
+ * key is 50*k/(1+39k) = 1.056 ms/row, well above 0.1875, so the clamp does NOT bind.
+ * cost(24) = 50 - (4.5/24)*16 = 47.0 ms. */
+TEST(the_step_cost_fit_extrapolates_below_the_range_on_a_positive_slope) {
+    const double k = DraftController::kRowCost;
+    StepCost c(k);
+    c.set_fit(true);
+    for (int i = 0; i < 10; ++i) { c.sample(40, 50.0); c.sample(64, 54.5); }
+    /* 24 rows is below both timed keys: the 40-row key (50 ms) carries the line down. */
+    CHECK_NEAR(c.cost(24), 50.0 - (4.5 / 24.0) * 16.0, 1e-9);   /* = 47.0; clamp does not bind */
+    /* Below the range the prior's ratio from the same key would price the step far cheaper
+     * (50 * 3.76 / 5.68 = 33.1 ms): the fitted line keeps the measured, flatter shape. */
+    CHECK(c.cost(24) > 50.0 * (1.0 + 23.0 * k) / (1.0 + 39.0 * k));
+}
+
+/* A, fit on, with unequal sample counts: the slope is the least-squares line weighted by
+ * min(n, 16), so a key with many samples (n = 20 -> weight 16) pulls it more than the two keys
+ * with two samples each (weight 2). The weighted slope differs from the unweighted one, and the
+ * extrapolated cost equals the hand-computed weighted value. Keys (24, 40, w2), (40, 50, w16),
+ * (64, 80, w2):
+ *   Sw = 20, Swr = 816, Swm = 1040, Swrr = 34944, Swrm = 44160
+ *   slope = (Sw*Swrm - Swr*Swm) / (Sw*Swrr - Swr^2) = 1728 / 1651.2 = 45/43 ms/row
+ * The prior's slope at the 24-row key is 40*k/(1+23k) = 1.277 ms/row, above 45/43, so the clamp
+ * does not bind; cost(8) = 40 + (45/43)*(8-24) = 1000/43 = 23.2558 ms. Equal weights would give
+ * slope 155/152 and cost(8) = 450/19 = 23.6842 ms, which the fit must NOT return. */
+TEST(the_step_cost_fit_weights_keys_by_their_sample_count) {
+    const double k = DraftController::kRowCost;
+    StepCost c(k);
+    c.set_fit(true);
+    for (int i = 0; i < 2; ++i)  { c.sample(24, 40.0); c.sample(64, 80.0); }
+    for (int i = 0; i < 20; ++i) c.sample(40, 50.0);            /* the heavily sampled key */
+    CHECK_EQ(c.samples(24), (int64_t)2);
+    CHECK_EQ(c.samples(40), (int64_t)20);
+    CHECK_EQ(c.samples(64), (int64_t)2);
+    const double weighted   = 1000.0 / 43.0;    /* hand-computed, weights 2 / 16 / 2 */
+    const double unweighted = 450.0 / 19.0;     /* the same means, equal weights */
+    CHECK_NEAR(c.cost(8), weighted, 1e-9);
+    CHECK(std::fabs(weighted - unweighted) > 1e-3);    /* the weights are not equal */
+    CHECK(std::fabs(c.cost(8) - unweighted) > 1e-3);   /* and the fit used them */
+}
+
+/* The experiment switches' parser (draft.h): unset, empty, not a number, a trailing character and
+ * a value outside the range all leave the default; a value inside it is taken. */
+TEST(the_draft_experiment_switches_parse_or_keep_their_defaults) {
+    CHECK_EQ(draft_env_int(nullptr, 1, 1024, 0), 0);
+    CHECK_EQ(draft_env_int("", 1, 1024, 0), 0);
+    CHECK_EQ(draft_env_int("7", 1, 1024, 0), 7);
+    CHECK_EQ(draft_env_int("0", 1, 1024, 0), 0);            /* below the range: the default */
+    CHECK_EQ(draft_env_int("1025", 1, 1024, 0), 0);         /* above it */
+    CHECK_EQ(draft_env_int("12x", 1, 1024, 7), 7);          /* a trailing character */
+    CHECK_EQ(draft_env_int("x", 1, 1024, 7), 7);
+    CHECK_EQ(draft_env_int("1", 0, 1, 0), 1);               /* the fit switch's own range */
+    CHECK_EQ(draft_env_int("2", 0, 1, 0), 0);
+    CHECK_NEAR(draft_env_real(nullptr, 1.0, 1024.0, 32.0), 32.0, 1e-12);
+    CHECK_NEAR(draft_env_real("8", 1.0, 1024.0, 32.0), 8.0, 1e-12);
+    CHECK_NEAR(draft_env_real("1e3", 1.0, 1024.0, 32.0), 1000.0, 1e-9);
+    CHECK_NEAR(draft_env_real("0.5", 1.0, 1024.0, 32.0), 32.0, 1e-12);   /* below the range */
+    CHECK_NEAR(draft_env_real("nan", 1.0, 1024.0, 32.0), 32.0, 1e-12);
+    CHECK_NEAR(draft_env_real("8.0 ", 1.0, 1024.0, 32.0), 32.0, 1e-12);  /* trailing */
+    CHECK_NEAR(draft_env_real("x", 1.0, 1024.0, 32.0), 32.0, 1e-12);
+}
+
+/* Restore every experiment variable even when a CHECK or REQUIRE leaves a case early. */
+class DraftEnvGuard {
+    struct Saved {
+        const char* name;
+        bool present;
+        std::string value;
+    };
+    std::vector<Saved> saved_;
+
+public:
+    DraftEnvGuard() {
+        for (const char* name : { "RADIANCE_DRAFT_COST_FIT", "RADIANCE_DRAFT_COST_WARM",
+                                  "RADIANCE_DRAFT_PRIOR_HALFLIFE", "RADIANCE_DRAFT_PRIOR_MINSEQS",
+                                  "RADIANCE_DRAFT_TRACE" }) {
+            const char* v = std::getenv(name);
+            saved_.push_back(Saved{ name, v != nullptr, v ? v : "" });
+        }
+    }
+    ~DraftEnvGuard() {
+        for (const Saved& s : saved_) {
+            if (s.present) (void)setenv(s.name, s.value.c_str(), 1);
+            else (void)unsetenv(s.name);
+        }
+    }
+    DraftEnvGuard(const DraftEnvGuard&) = delete;
+    DraftEnvGuard& operator=(const DraftEnvGuard&) = delete;
+
+    void set(const char* name, const char* value) { REQUIRE_EQ(setenv(name, value, 1), 0); }
+    void unset(const char* name) { REQUIRE_EQ(unsetenv(name), 0); }
+};
+
+void check_draft_experiment_defaults(const DraftController& c) {
+    CHECK(!c.cost_fit());
+    CHECK(!c.plain_cost_fit());
+    CHECK_EQ(c.cost_warm(), 0);
+    CHECK_NEAR(c.prior_half_life(), DraftController::kPriorHalfLifeSeqs, 1e-12);
+    CHECK_EQ(c.prior_min_seqs(), (int64_t)DraftController::kPriorMinSeqs);
+    CHECK_EQ(c.trace_interval(), 0);
+}
+
+/* Configure a real controller with each variable set: the observable cost, sample and prior
+ * behaviour changes, invalid values do not, and one configure after unsetenv restores defaults. */
+TEST(the_draft_controller_configure_reads_the_experiment_environment) {
+    DraftEnvGuard env;
+    DraftController::Params p;
+    p.max_depth = 6;
+    p.adapt = true;
+    DraftController c;
+    check_draft_experiment_defaults(c);          /* the constructor's defaults */
+    REQUIRE_OK(c.configure(p));
+    check_draft_experiment_defaults(c);
+
+    /* A: two timed keys make the untimed 64-row cost differ from the prior's ratio. */
+    c.step_time(24, 47.0);
+    c.step_time(40, 50.0);
+    const double shape = 50.0 * (1.0 + 63.0 * DraftController::kRowCost) /
+                         (1.0 + 39.0 * DraftController::kRowCost);
+    CHECK_NEAR(c.step_cost(64), shape, 1e-9);
+    env.set("RADIANCE_DRAFT_COST_FIT", "1");
+    REQUIRE_OK(c.configure(p));
+    CHECK(c.cost_fit());
+    CHECK(c.plain_cost_fit());                   /* configure propagates to both StepCost objects */
+    c.step_time(24, 47.0);
+    c.step_time(40, 50.0);
+    CHECK_NEAR(c.step_cost(64), 54.5, 1e-9);
+    CHECK(c.step_cost(64) < shape);
+
+    /* B: the first three valid samples are absent from every cost statistic. */
+    env.unset("RADIANCE_DRAFT_COST_FIT");
+    env.set("RADIANCE_DRAFT_COST_WARM", "3");
+    REQUIRE_OK(c.configure(p));
+    CHECK_EQ(c.cost_warm(), 3);
+    for (int i = 0; i < 3; ++i) c.step_time(8, 20.0, 8, 9.0);
+    CHECK_EQ(c.cost_samples(8), (int64_t)0);
+    CHECK_EQ(c.timed_samples(), (int64_t)0);
+    CHECK_EQ(c.depth0_step_samples_for_test(), (int64_t)0);
+    c.step_time(8, 20.0, 8, 9.0);
+    CHECK_EQ(c.cost_samples(8), (int64_t)1);
+    CHECK_NEAR(c.step_cost(8), 20.0, 1e-9);
+
+    /* C: two finished sequences suffice, and their mean is the new sequence's prior. */
+    env.unset("RADIANCE_DRAFT_COST_WARM");
+    env.set("RADIANCE_DRAFT_PRIOR_HALFLIFE", "8");
+    env.set("RADIANCE_DRAFT_PRIOR_MINSEQS", "2");
+    REQUIRE_OK(c.configure(p));
+    CHECK_NEAR(c.prior_half_life(), 8.0, 1e-12);
+    CHECK_EQ(c.prior_min_seqs(), (int64_t)2);
+    for (int i = 0; i < 2; ++i) {
+        DraftAdapt s = estimate(c, 0.95, 0.95);
+        s.n[0] = 100;
+        c.adapt_retire(s);
+    }
+    CHECK_NEAR(c.prior_at(5), 0.95, 1e-6);
+
+    /* Empty, non-numeric, trailing-junk and out-of-range values are all the unset state. */
+    for (const char* bad : { "", "abc", "5x" }) {
+        env.set("RADIANCE_DRAFT_COST_FIT", bad);
+        env.set("RADIANCE_DRAFT_COST_WARM", bad);
+        env.set("RADIANCE_DRAFT_PRIOR_HALFLIFE", bad);
+        env.set("RADIANCE_DRAFT_PRIOR_MINSEQS", bad);
+        env.set("RADIANCE_DRAFT_TRACE", bad);
+        REQUIRE_OK(c.configure(p));
+        check_draft_experiment_defaults(c);
+    }
+    env.set("RADIANCE_DRAFT_COST_FIT", "2");
+    env.set("RADIANCE_DRAFT_COST_WARM", "1025");
+    env.set("RADIANCE_DRAFT_PRIOR_HALFLIFE", "1025.0");
+    env.set("RADIANCE_DRAFT_PRIOR_MINSEQS", "65");
+    env.set("RADIANCE_DRAFT_TRACE", "100001");
+    REQUIRE_OK(c.configure(p));
+    check_draft_experiment_defaults(c);
+
+    /* Reconfiguring after the variables are gone returns every default, not the prior run's. */
+    env.unset("RADIANCE_DRAFT_COST_FIT");
+    env.unset("RADIANCE_DRAFT_COST_WARM");
+    env.unset("RADIANCE_DRAFT_PRIOR_HALFLIFE");
+    env.unset("RADIANCE_DRAFT_PRIOR_MINSEQS");
+    env.unset("RADIANCE_DRAFT_TRACE");
+    REQUIRE_OK(c.configure(p));
+    check_draft_experiment_defaults(c);
+    CHECK_NEAR(c.prior_at(0), DraftController::kPrior, 1e-9);
+    c.step_time(8, 20.0);
+    CHECK_EQ(c.cost_samples(8), (int64_t)1);
+}
+
 /* The head depth is the step's. A serial head runs as many rounds as the step's deepest window,
  * so a sequence that accepts deep is worth deep rounds only while its neighbours' loss to them
  * (every round is a pass over every drafting row) does not outweigh it. */
@@ -5548,6 +5796,95 @@ TEST(the_adaptive_window_starts_a_sequence_from_finished_sequences_not_pooled_ve
     CHECK_EQ(f.sch.draft().step_depth(), 1);
     CHECK_OK(f.sch.set_draft(e, draft, 4));
     CHECK_EQ(f.sch.find(e)->n_draft, 1);
+}
+
+/* B. Cold start: the first valid steps after configure are not samples of a step, so a launch's
+ * first steps cannot anchor an extrapolation; the next one is. */
+TEST(the_draft_controller_can_leave_the_first_steps_out_as_cold_start) {
+    DraftController c = adaptive_controller(6);
+    CHECK_EQ(c.cost_warm(), 0);                       /* off by default */
+    c.set_experiment_for_test(3, 0.0, 0);
+    CHECK_EQ(c.cost_warm(), 3);
+    for (int i = 0; i < 3; ++i) c.step_time(8, 20.0, 8, 9.0);
+    CHECK_EQ(c.cost_samples(8), (int64_t)0);
+    /* Nothing timed: the step is still priced on the prior. */
+    CHECK_NEAR(c.step_cost(8), 1.0 + 7.0 * DraftController::kRowCost, 1e-12);
+    c.step_time(8, 20.0, 8, 9.0);
+    CHECK_EQ(c.cost_samples(8), (int64_t)1);
+    CHECK_NEAR(c.step_cost(8), 20.0, 1e-9);
+
+    /* A sample that is not one does not spend the warm-up. */
+    DraftController d = adaptive_controller(6);
+    d.set_experiment_for_test(2, 0.0, 0);
+    d.step_time(0, 5.0);
+    d.step_time(4, -1.0);
+    CHECK_EQ(d.cost_samples(4), (int64_t)0);
+    d.step_time(4, 12.0);
+    CHECK_EQ(d.cost_samples(4), (int64_t)0);          /* the first valid one is still warm */
+    d.step_time(4, 12.0);
+    CHECK_EQ(d.cost_samples(4), (int64_t)0);          /* and the second */
+    d.step_time(4, 12.0);
+    CHECK_EQ(d.cost_samples(4), (int64_t)1);
+}
+
+/* B, the warm-up leaves the rest of step_time's bookkeeping alone too: during the first N valid
+ * steps neither timed_ (cost_'s sample count) nor depth 0's per-class drafting-step statistics
+ * (dn_, dtn_) advance, because the cold-start return is before all of them. The N+1-th step is a
+ * real sample and moves all three. */
+TEST(the_draft_controller_warm_up_leaves_depth0_statistics_alone) {
+    DraftController c = adaptive_controller(6);
+    c.set_experiment_for_test(3, 0.0, 0);
+    CHECK_EQ(c.timed_samples(), (int64_t)0);
+    CHECK_EQ(c.depth0_step_samples_for_test(), (int64_t)0);
+    CHECK_EQ(c.depth0_token_samples_for_test(), (int64_t)0);
+    for (int i = 0; i < 3; ++i) c.step_time(8, 20.0, 8, 9.0);   /* n_rows and tokens given */
+    /* Three cold-start samples: nothing timed, no depth-0 statistics. */
+    CHECK_EQ(c.cost_samples(8), (int64_t)0);
+    CHECK_EQ(c.timed_samples(), (int64_t)0);
+    CHECK_EQ(c.depth0_step_samples_for_test(), (int64_t)0);
+    CHECK_EQ(c.depth0_token_samples_for_test(), (int64_t)0);
+    /* The fourth is a real sample: cost_, timed_ and depth 0's row class all advance. */
+    c.step_time(8, 20.0, 8, 9.0);
+    CHECK_EQ(c.cost_samples(8), (int64_t)1);
+    CHECK_EQ(c.timed_samples(), (int64_t)1);
+    CHECK_EQ(c.depth0_step_samples_for_test(), (int64_t)1);
+    CHECK_EQ(c.depth0_token_samples_for_test(), (int64_t)1);
+}
+
+/* C. The acceptance prior's half-life and the finished sequences it needs, overridden: with two
+ * sequences finished the override is already using them where the default still holds the fixed
+ * prior, and a shorter half-life follows a change of traffic further. */
+TEST(the_adaptive_window_prior_can_be_made_to_move_faster) {
+    auto finished = [](DraftController& c, double a0, double rest) {
+        DraftAdapt s = estimate(c, a0, rest);
+        s.n[0] = 100;
+        c.adapt_retire(s);
+    };
+    DraftController slow = adaptive_controller(6);    /* the defaults */
+    DraftController fast = adaptive_controller(6);
+    fast.set_experiment_for_test(0, 8.0, 2);
+    CHECK_EQ(fast.prior_min_seqs(), (int64_t)2);
+    CHECK_NEAR(fast.prior_half_life(), 8.0, 1e-12);
+
+    /* Two finished sequences: four are needed by default, two by the override. */
+    for (int i = 0; i < 2; ++i) {
+        finished(slow, 0.95, 0.95);
+        finished(fast, 0.95, 0.95);
+    }
+    CHECK_NEAR(slow.prior_at(5), DraftController::kPrior, 1e-9);
+    CHECK(fast.prior_at(5) > DraftController::kPrior);
+    CHECK_NEAR(fast.prior_at(5), 0.95, 1e-6);
+
+    /* Eighteen more high sequences, then one low: the shorter half-life follows the low one. */
+    for (int i = 0; i < 18; ++i) {
+        finished(slow, 0.95, 0.95);
+        finished(fast, 0.95, 0.95);
+    }
+    finished(slow, 0.1, 0.1);
+    finished(fast, 0.1, 0.1);
+    CHECK(fast.prior_at(5) < slow.prior_at(5));
+    CHECK(fast.prior_at(5) < 0.95);
+    CHECK(slow.prior_at(5) < 0.95);
 }
 
 /* Prompt lookup is not the head. An n-gram fallback draft counts in the reported acceptance but
@@ -5975,6 +6312,128 @@ TEST(probe_back_off_doubles_the_interval_while_depth_zero_keeps_winning) {
     c.set_probe_every(4096);
     (void)probe_gaps(c, zf, 50);
     CHECK(c.probe_interval() <= 4096);
+}
+
+int draft_trace_lines(const std::string& s) {
+    return (int)std::count(s.begin(), s.end(), '\n');
+}
+
+/* D: the sink captures the real plan_step output without touching stderr. Off emits nothing;
+ * TRACE=N emits on drafting steps 2, 4, 6, ... and never on a step held at depth 0. */
+TEST(the_draft_controller_trace_cadence_is_observable_without_stderr) {
+    DraftEnvGuard env;
+    DraftController c = adaptive_controller(4);
+    std::string lines;
+    c.set_trace_sink_for_test(&lines);
+    DraftAdapt s = estimate(c, 0.9, 0.9);
+    DraftAdapt* one[1] = { &s };
+    for (int i = 0; i < 5; ++i) (void)c.plan_step(one, 1, 1);
+    CHECK(lines.empty());                        /* the default is off */
+
+    env.set("RADIANCE_DRAFT_TRACE", "2");
+    REQUIRE_OK(c.configure(c.params()));
+    lines.clear();
+    for (int i = 0; i < 7; ++i) (void)c.plan_step(one, 1, 1);
+    CHECK_EQ(draft_trace_lines(lines), 3);
+    CHECK(lines.find("step 2 ") != std::string::npos);
+    CHECK(lines.find("step 4 ") != std::string::npos);
+    CHECK(lines.find("step 6 ") != std::string::npos);
+    CHECK(lines.find("step 7 ") == std::string::npos);
+    CHECK(lines.find('\0') == std::string::npos);
+}
+
+/* The fields are those plan_step computed, not a second policy calculation: one sequence at
+ * 0.9 a position has stops at three, and exact costs at 2/3/4 rows make D one pay best. */
+TEST(the_draft_controller_trace_fields_match_an_independent_simple_case) {
+    DraftEnvGuard env;
+    env.set("RADIANCE_DRAFT_COST_FIT", "1");
+    env.set("RADIANCE_DRAFT_PRIOR_HALFLIFE", "8");
+    env.set("RADIANCE_DRAFT_PRIOR_MINSEQS", "2");
+    env.set("RADIANCE_DRAFT_TRACE", "1");
+    DraftController::Params p;
+    p.max_depth = 3;
+    p.adapt = true;
+    DraftController c;
+    REQUIRE_OK(c.configure(p));
+    std::string lines;
+    c.set_trace_sink_for_test(&lines);
+    c.step_time(2, 10.0);
+    c.step_time(3, 20.0);
+    c.step_time(4, 30.0);
+    DraftAdapt s;
+    for (int j = 0; j < RAD_SCHED_MAX_SPEC; ++j) s.a[j] = 0.9f;
+    s.depth = 3;
+    DraftAdapt* one[1] = { &s };
+    CHECK_EQ(c.plan_step(one, 1, 1), 1);         /* 1.9/10, 2.71/20, 3.439/30 */
+    const std::string want =
+        "radiance: draft ctl: cycle 0 step 1 seq 1 rows 1 D 1 prev 0 q 2 |"
+        " 1:1.900:10.000:1 2:2.710:20.000:1 3:3.439:30.000:1 | prior"
+        " 0.800 0.800 0.800 | fit 1 warm 0 half-life 8.0 minseqs 2\n";
+    CHECK_EQ(lines, want);
+}
+
+/* A cycle held at D = 0 is not a drafting step: after the controller settles at zero, the
+ * remaining zero cycles of the probe interval emit no trace; the next two probe cycles do, and
+ * the return to zero does not. */
+TEST(the_draft_controller_trace_does_not_count_depth_zero_steps) {
+    DraftEnvGuard env;
+    DraftController z = depth0_controller(5);
+    env.set("RADIANCE_DRAFT_TRACE", "1");
+    REQUIRE_OK(z.configure(z.params()));         /* read the switch, then rebuild the same case */
+    std::string lines;
+    z.set_trace_sink_for_test(&lines);
+    DraftAdapt u[4];
+    DraftAdapt* zf[4];
+    for (int i = 0; i < 4; ++i) { u[i] = estimate(z, 0.6, 0.6); zf[i] = &u[i]; }
+    time_four_windows(z);
+    const int P0 = 1 + DraftController::kPlainWarm + 3;
+    for (int t = 0; t < P0; ++t) {
+        CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+        if (t > 0) z.plain_time(4, 15.0);
+    }
+    REQUIRE_EQ(z.plan_step(zf, 4, 4), 0);
+    REQUIRE(!z.head_runs());
+    lines.clear();
+
+    /* The settled controller has spent one zero cycle (the move above counts as since_probe_ 1);
+     * kProbeEvery cycles at 0 in all, so fourteen more reach the probe interval. None drafts, so
+     * none is traced. */
+    for (int t = 2; t < DraftController::kProbeEvery; ++t) {
+        CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+        z.plain_time(4, 15.0);
+    }
+    CHECK(lines.empty());
+    CHECK_EQ(z.plan_step(zf, 4, 4), 1);          /* the two drafting probe cycles */
+    CHECK_EQ(z.plan_step(zf, 4, 4), 1);
+    CHECK_EQ(draft_trace_lines(lines), 2);
+    CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+    CHECK_EQ(draft_trace_lines(lines), 2);       /* back at zero is not a drafting step */
+}
+
+/* Huge finite costs make each per-depth field hundreds of characters long. The 2048-byte record
+ * must still fit, say that it was cut, and keep its terminating newline. */
+TEST(the_draft_controller_trace_truncation_stays_terminated_and_fits) {
+    DraftEnvGuard env;
+    env.set("RADIANCE_DRAFT_TRACE", "1");
+    DraftController::Params p;
+    p.max_depth = RAD_SCHED_MAX_SPEC;
+    p.adapt = true;
+    DraftController c;
+    REQUIRE_OK(c.configure(p));
+    std::string lines;
+    c.set_trace_sink_for_test(&lines);
+    for (int q = 2; q <= RAD_SCHED_MAX_SPEC + 1; ++q) c.step_time(q, 1.0e308);
+    DraftAdapt s;
+    s.a[0] = 0.9f;
+    s.depth = 1;
+    DraftAdapt* one[1] = { &s };
+    (void)c.plan_step(one, 1, 1);
+    REQUIRE_EQ(draft_trace_lines(lines), 1);
+    REQUIRE(!lines.empty());
+    CHECK(lines.size() < 2048);
+    CHECK(lines.back() == '\n');
+    REQUIRE(lines.size() >= 4);
+    CHECK(lines.compare(lines.size() - 4, 4, "...\n") == 0);
 }
 
 /* ------------------------------------------------------------------ the hybrid (scheduler.h)

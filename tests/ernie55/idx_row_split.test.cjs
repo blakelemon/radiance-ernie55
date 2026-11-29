@@ -6,7 +6,10 @@
 // and an all_gather joins the runs' slot lists for ernie_mla_sparse_attn; the key side and the query-side
 // projections stay whole on every rank, so each row's selection is bit-identical to the replicated one's. A
 // step splits when T >= 256 rows, or T >= 16 and T*max_ctx_len >= 2^18 (idx_split_step). The switch is off by
-// default and inert at TP 1. The collectives overlap is declined when the row split is on (ov_declare).
+// default and inert at TP 1. The collectives overlap (RADIANCE_ERNIE55_AR_OVERLAP=1) now COMBINES with the split
+// (ov_step's combined schedule): the slot-list gather rides lane 1 with the reduces, so case (d) checks the
+// combined run equals the plain (split-only) run; case (e) checks the overlap's `overlap` 1 all_reduce param is
+// declared only with the overlap switch on (the narrow lane row), and the graph is neutral with it off.
 //
 // The fixture is tiny (max-model-len 1024), so the "T >= 16 and T*max_ctx_len >= 2^18" rule cannot trigger
 // here: with max_ctx_len <= 1024 that bound needs T >= 256, which the first rule already covers. The split is
@@ -22,8 +25,19 @@
 //       (iii) two concurrent requests of different lengths (a multi-sequence step); (iv) the DSpark drafter on
 //       (spec 7), so the verify rows pass through the indexer; (v) score tiling on (ernie55_idx_tile), the
 //       ernie_dsa_topk_tiled path.
-//   (d) both RADIANCE_ERNIE55_IDX_ROW_SPLIT=1 and RADIANCE_ERNIE55_AR_OVERLAP=1 at TP 2: the server starts, the
-//       overlap is declined with a reason naming the indexer row split, and the output equals the plain run.
+//   (d) both RADIANCE_ERNIE55_IDX_ROW_SPLIT=1 and RADIANCE_ERNIE55_AR_OVERLAP=1 at TP 2: the combined schedule runs
+//       (overlap on, pieced, not declined) and the output equals the plain (split-only) run. The combined path
+//       prints its own per-step trace line (pieces, rows per piece, the rows this rank indexed per piece, the
+//       gather's lane, READ BACK from the runtime rather than written as a literal) next to the serial-format
+//       split line, and (d) checks the per-rank rows sum to T. A 257-row prompt is pieced 128 + 129: with world 2
+//       rank 0's run [0, 129) STRADDLES the cut, so it indexes 128 rows in piece A and ONE row in piece B; (d)
+//       checks the per-piece counts, that the two pieces' tokens equal the serial split path's, and that the
+//       pieces really ran (two prefill steps for the 257-row prompt).
+//   (f) a replayed step (the same T = 257 prompt twice) gives the same tokens as the first pass and as the
+//       serial split path: the combined schedule is a pure function of the step shape, so a recorded pass
+//       replays the same collectives on the same lanes.
+//   (e) at TP 2 the AR-overlap switch declares `overlap` 1 on every all_reduce only when on; off (unset/0) the
+//       declared graph is byte-identical to the switch-unset one.
 //   In (c-i..c-v) and (d) the ON arm also sets RADIANCE_ERNIE55_IDX_ROW_SPLIT_TRACE=1 and the per-rank trace is
 //   checked (a T >= 256 step; r0 = rank*run and per-rank rows summing to T; in (c-ii) an odd T >= 257 with unequal
 //   rows); the OFF arm sets the trace env too and must emit no trace line.
@@ -89,7 +103,9 @@ function debugGraph(tp, env = {}) {
     '    debug-graph: true', '    max-num-seqs: 2', '    max-num-batched-tokens: 256', '    max-model-len: 1024',
     '    num-speculative-tokens: 0', ''].join('\n'));
   const spawnEnv = {...process.env, ROCR_VISIBLE_DEVICES: '99', RADIANCE_HOST_DEVICES: String(tp), RADIANCE_HOST_VRAM_MIB: '512', ...env};
-  if (!(SW in env)) delete spawnEnv[SW];
+  // Each switch is removed when the caller does not pass it, so "unset" is really unset and an ambient
+  // value cannot turn an OFF (or a plain) run on.
+  for (const k of [SW, TR, AR, 'RADIANCE_ERNIE55_AR_OVERLAP_MIN']) if (!(k in env)) delete spawnEnv[k];
   const r = h.sh(b.radiance, ['--config', y], {env: spawnEnv});
   const out = {status: r.status, text: r.stdout + r.stderr};
   _dg.set(key, out);
@@ -121,10 +137,32 @@ function assertSplitRan(log, what) {
   assert.ok(st.some(s => s.ntok >= 256), `${what}: no step reached the 256-row split threshold (max n_tok ${Math.max(...st.map(s => s.ntok))})`);
 }
 
+// One engine step's token count from RADIANCE_LOG_STEPS, in order (`step N <phase> n_seq=K n_tok=T ...`).
+const stepToks = log => [...log.matchAll(/step \d+ (?:prefill|decode|MIXED) n_seq=\d+ n_tok=(\d+)/g)].map(m => +m[1]);
+// The serial (row-split-only) path's own combined-line absence, and the pieced path's step counts: a T-row
+// prompt at max-num-batched-tokens 256 is one prefill step serially and two pieced (>= min_rows 16).
+const assertPieced = (log, T, what) => {
+  const tk = stepToks(log);
+  assert.ok(tk.includes(T), `${what}: no ${T}-row prefill step ran (${tk.join(',')})`);
+  assert.ok(tk.filter(t => t === T).length >= 2,
+    `${what}: the ${T}-row step was not pieced (one ${T}-row step: ${tk.join(',')})`);
+};
+
 // The per-rank row-split trace (RADIANCE_ERNIE55_IDX_ROW_SPLIT_TRACE=1), one line per rank per split step:
 //   radiance: ernie55: idx row split step: T=.. run=.. r0=.. rows=.. rank=.. world=..
 const TRACE_RE = /idx row split step: T=(\d+) run=(\d+) r0=(\d+) rows=(\d+) rank=(\d+) world=(\d+)/g;
 const traceLines = log => [...log.matchAll(TRACE_RE)].map(m => ({T: +m[1], run: +m[2], r0: +m[3], rows: +m[4], rank: +m[5], world: +m[6]}));
+
+// The combined schedule's own per-step line (ov_step's combined branch), printed next to the serial-format line:
+//   radiance: ernie55: idx row split combined step: T=.. pieces=2 piece_rows=..,.. indexed=..,.. run=.. r0=..
+//     rows=.. rank=.. world=.. gather_lane=1
+// `piece_rows` is the two pieces' row counts (they sum to T), `indexed` the rows of each piece this rank's run
+// covers (they sum to this rank's `rows`), and `gather_lane` is the lane the slot-list all_gather was issued on.
+const COMBINED_TRACE_RE = /idx row split combined step: T=(\d+) pieces=(\d+) piece_rows=(\d+),(\d+) indexed=(\d+),(\d+) run=(\d+) r0=(\d+) rows=(\d+) rank=(\d+) world=(\d+) gather_lane=(\d+)/g;
+const combinedTraceLines = log => [...log.matchAll(COMBINED_TRACE_RE)].map(m => ({
+  T: +m[1], pieces: +m[2], rows0: +m[3], rows1: +m[4], idx0: +m[5], idx1: +m[6],
+  run: +m[7], r0: +m[8], rows: +m[9], rank: +m[10], world: +m[11], lane: +m[12],
+}));
 
 // Assert the trace teeth for an ON arm. Both ranks' stderr reaches srv.log: the host backend runs one thread per
 // rank in a single process (core/device/host.cpp), so every rank's fprintf(stderr) is captured, and RADIANCE_LOG_STEPS
@@ -155,6 +193,33 @@ function assertTrace(log, what, {odd = false} = {}) {
   }
   assert.ok(big > 0, `${what}: no trace step reached T >= 256 (max T ${Math.max(...tl.map(t => t.T))})`);
   if (odd) assert.ok(oddBig > 0, `${what}: no odd trace step with T >= 257 (the odd-T case did not exercise an odd split)`);
+}
+// The combined path's per-step trace (case (d) only: the plain split-only run never enters ov_step's combined
+// branch). Same per-step grouping as assertTrace -- `world` consecutive lines share T/pieces/piece_rows -- plus the
+// combined line's own teeth: the pieces' rows sum to T, this rank's per-piece indexed rows sum to its `rows`, the
+// per-rank rows sum to T across ranks, each piece's indexed rows sum to that piece's row count across ranks, and the
+// slot-list gather was issued on lane 1.
+function assertCombinedTrace(log, what) {
+  const tl = combinedTraceLines(log);
+  assert.ok(tl.length > 0, `${what}: no idx-row-split combined trace line captured (the combined schedule did not run)`);
+  const world = tl[0].world;
+  assert.ok(world >= 2, `${what}: combined trace world ${world} < 2`);
+  assert.ok(tl.every(t => t.world === world), `${what}: combined trace lines disagree on world (${[...new Set(tl.map(t => t.world))]})`);
+  assert.equal(tl.length % world, 0, `${what}: ${tl.length} combined trace lines is not a multiple of world ${world}`);
+  for (let i = 0; i < tl.length; i += world) {
+    const g = tl.slice(i, i + world), T = g[0].T;
+    assert.ok(g.every(t => t.T === T), `${what}: a step's combined lines disagree on T: ${JSON.stringify(g)}`);
+    assert.ok(g.every(t => t.pieces === 2), `${what}: the combined step did not run two pieces: ${JSON.stringify(g)}`);
+    assert.ok(g.every(t => t.rows0 + t.rows1 === T), `${what}: the pieces' rows do not sum to T ${T}: ${JSON.stringify(g)}`);
+    assert.ok(g.every(t => t.idx0 + t.idx1 === t.rows), `${what}: a rank's per-piece indexed rows do not sum to its rows: ${JSON.stringify(g)}`);
+    assert.ok(g.every(t => t.r0 === t.rank * t.run), `${what}: a combined rank's r0 is not rank*run (T ${T}): ${JSON.stringify(g)}`);
+    assert.ok(g.every(t => t.lane === 1), `${what}: the combined slot-list gather was not issued on lane 1: ${JSON.stringify(g)}`);
+    const ranks = g.map(t => t.rank).sort((a, b) => a - b);
+    assert.ok(eq(ranks, Array.from({length: world}, (_, j) => j)), `${what}: a step's combined ranks are not 0..${world - 1}: ${ranks}`);
+    assert.equal(g.reduce((s, t) => s + t.rows, 0), T, `${what}: combined per-rank rows do not sum to T ${T}: ${JSON.stringify(g)}`);
+    assert.equal(g.reduce((s, t) => s + t.idx0, 0), g[0].rows0, `${what}: piece 0's per-rank indexed rows do not sum to its rows: ${JSON.stringify(g)}`);
+    assert.equal(g.reduce((s, t) => s + t.idx1, 0), g[0].rows1, `${what}: piece 1's per-rank indexed rows do not sum to its rows: ${JSON.stringify(g)}`);
+  }
 }
 // The OFF arm sets the trace env too but must emit no trace line (the split branch is not taken with the switch off).
 const assertNoTrace = (log, what) => assert.equal(traceLines(log).length, 0, `${what}: the switch-OFF arm emitted an idx-row-split trace line`);
@@ -287,24 +352,119 @@ test('(c-v) TP2, score tiling on (ernie55_idx_tile): on == off on the ernie_dsa_
   assertTrace(on.log, 'on (c-v)'); assertNoTrace(off.log, 'off (c-v)');
 });
 
-// (d) both switches at TP 2: the overlap is declined because the row split is on, and the output equals the plain
-// (row-split-on) run -- the declined overlap changes nothing.
-test('(d) TP2, row split + AR overlap: overlap declined (reason names the row split), output == plain', {timeout: 2400000}, async () => {
+// (d) both switches at TP 2: the collectives overlap and the indexer row split COMBINE (ov_step's combined
+// schedule -- the slot-list gather rides lane 1 with the reduces and the attention reads the gathered list).
+// Two prompts: 700 rows (even pieces) and 257 rows (pieces 128 + 129, so rank 0's run [0, 129) STRADDLES the
+// cut and it indexes 128 rows in piece A and ONE row in piece B). Each combined run equals the plain
+// (split-only) run in tokens and top-3 logprobs; the overlap really ran (its log line, two prefill steps for
+// the 257-row prompt, the pieced path) and was NOT declined.
+test('(d) TP2, row split + AR overlap: combined == plain, incl. a 257-row straddling step (1-row piece)', {timeout: 3000000}, async () => {
   const rad = getModel();
-  const P = ck.rnd(707, 700);
-  const run = async env => {
-    const srv = await ck.serveX(rad, 0, {...env, RADIANCE_LOG_STEPS: '1'}, {seqs: 1, tokens: 256, tp: 2});
+  const run = async (P, env, tokens) => {
+    const srv = await ck.serveX(rad, 0, {...env, RADIANCE_LOG_STEPS: '1'}, {seqs: 1, tokens, tp: 2});
     assert.ok(!srv.failed, `server did not start:\n` + (srv.log || '').split('\n').slice(-20).join('\n'));
     try { return {res: await ck.genFull(srv, P, NT), log: srv.log}; }
     finally { srv.stop(); }
   };
-  const plain = await run(ON);                          // row split on, no overlap requested
-  const both = await run({...ON, [AR]: '1'});           // row split on, overlap requested (and declined)
-  sameTokens(plain.res, both.res, 'row split + overlap vs plain');
-  assert.match(both.log, /collectives overlap requested but off: the indexer row split is on/,
-    'the overlap was not declined with the row-split reason: ' + both.log.slice(-2000));
-  assert.doesNotMatch(plain.log, /collectives overlap requested but off/,
-    'the plain run (no overlap requested) printed an overlap-declined line');
-  // (d) has no OFF arm -- both runs have the switch on -- so both must carry the trace (T >= 256 teeth).
-  assertTrace(plain.log, 'plain (d)'); assertTrace(both.log, 'both (d)');
+  for (const [tag, P, tokens] of [['700-row', ck.rnd(707, 700), 256], ['257-row', ck.rnd(717, 257), 512]]) {
+    const plain = await run(P, ON, tokens);                          // row split on, no overlap requested
+    const both = await run(P, {...ON, [AR]: '1', RADIANCE_ERNIE55_AR_OVERLAP_MIN: '16'}, tokens);   // combined
+    sameTokens(plain.res, both.res, `row split + overlap (combined) vs plain, ${tag}`);
+    // The combined path ran: the overlap is on, the step was pieced, and it was not declined.
+    assert.match(both.log, /collectives overlap on/, `the overlap did not turn on (${tag}): ` + both.log.slice(-2000));
+    assert.match(both.log, /prefill step runs as two pieces/, `the pieced path did not run (${tag}): ` + both.log.slice(-2000));
+    assert.doesNotMatch(both.log, /collectives overlap requested but off/,
+      `the overlap was declined with both switches on (${tag}): ` + both.log.slice(-2000));
+    assert.doesNotMatch(both.log, /overlap off for this program/,
+      `the combined program failed ov_plan_ok (${tag}): ` + both.log.slice(-2000));
+    assert.doesNotMatch(both.log, /combined indexer split \+ overlap is off/,
+      `the combined schedule declined the row bands (${tag}): ` + both.log.slice(-2000));
+    // The plain arm requests no overlap, so it must not print the overlap-on line.
+    assert.doesNotMatch(plain.log, /collectives overlap on/,
+      `the plain run (no overlap requested) printed an overlap-on line (${tag})`);
+    assert.doesNotMatch(plain.log, /collectives overlap requested but off/,
+      `the plain run (no overlap requested) printed an overlap-declined line (${tag})`);
+    // Both runs carry the serial-format split trace (T >= 256 teeth). Only the combined run enters ov_step's
+    // combined branch, so only it carries the combined line.
+    assertTrace(plain.log, `plain (d, ${tag})`); assertTrace(both.log, `both (d, ${tag})`);
+    assert.doesNotMatch(plain.log, /idx row split combined step/,
+      `the plain run (no overlap requested) ran the combined schedule (${tag}): ` + plain.log.slice(-2000));
+    assertCombinedTrace(both.log, `both (d, ${tag})`);
+    if (tag === '257-row') {
+      // The straddling teeth: a rank with rows > 0 indexed in BOTH pieces, and some rank's piece-B run was
+      // ONE row (rank 0's run is [0, 129), the cut is at 128). Two prefill steps of 257 rows = the pieced path.
+      const tl = combinedTraceLines(both.log);
+      assert.ok(tl.some(t => t.idx0 > 0 && t.idx1 > 0),
+        `257-row: no rank straddled the cut (indexed rows in both pieces): ${JSON.stringify(tl)}`);
+      assert.ok(tl.some(t => t.idx1 === 1),
+        `257-row: no rank had a 1-row piece-B indexer run: ${JSON.stringify(tl)}`);
+      assertPieced(both.log, 257, '257-row combined');
+    }
+    // The combined line's per-rank rows are the serial line's, step for step. The two lines are printed
+    // adjacently by one rank, but two ranks' stderr can interleave between them, so match per (T, rank).
+    const group = tl => {
+      const m = new Map();
+      for (const t of tl) { const k = `${t.T}|${t.rank}`; if (!m.has(k)) m.set(k, []); m.get(k).push(t); }
+      return m;
+    };
+    const A = group(traceLines(both.log)), B = group(combinedTraceLines(both.log));
+    assert.equal(A.size, B.size, `both (d, ${tag}): the split trace has ${A.size} (T, rank) groups, the combined one ${B.size}`);
+    for (const [k, arr] of A) {
+      const u = B.get(k);
+      assert.ok(u && u.length === arr.length,
+        `both (d, ${tag}): the combined trace has ${u ? u.length : 0} lines for T/rank ${k}, the split trace ${arr.length}`);
+      for (let i = 0; i < arr.length; i++)
+        assert.ok(u[i].run === arr[i].run && u[i].r0 === arr[i].r0 && u[i].rows === arr[i].rows,
+          `both (d, ${tag}): combined line ${i} for T/rank ${k} disagrees with the split line: ${JSON.stringify(arr[i])} vs ${JSON.stringify(u[i])}`);
+    }
+  }
+});
+
+// (f) a replayed step: the same 257-row prompt twice on one server. The combined schedule is a pure function
+// of the step shape (idx_split_step; the key's T/max_ctx_len/pointers), so the second, identical step issues
+// the same collectives on the same lanes: its tokens and top-3 logprobs equal the first pass's, and both
+// equal the serial split path's (c-ii). Two 257-row prefill steps also make the step pieced (assertPieced).
+test('(f) TP2, a replayed 257-row step: identical tokens (combined == plain == replay)', {timeout: 3000000}, async () => {
+  const rad = getModel();
+  const P = ck.rnd(727, 257);
+  const run = async (prompts, env) => {
+    const srv = await ck.serveX(rad, 0, {...env, RADIANCE_LOG_STEPS: '1'}, {seqs: 1, tokens: 512, tp: 2});
+    assert.ok(!srv.failed, `server did not start:\n` + (srv.log || '').split('\n').slice(-20).join('\n'));
+    try { return {res: await Promise.all(prompts.map(p => ck.genFull(srv, p, NT))), log: srv.log}; }
+    finally { srv.stop(); }
+  };
+  const plain = await run([P], ON);                                       // the serial split path, once
+  const twice = await run([P, P], {...ON, [AR]: '1', RADIANCE_ERNIE55_AR_OVERLAP_MIN: '16'});   // combined, twice
+  sameTokens(plain.res[0], twice.res[0], 'replay: combined first pass vs plain');
+  sameTokens(twice.res[0], twice.res[1], 'replay: combined second pass vs first');
+  assertCombinedTrace(twice.log, 'replay (f)');
+  const tk = stepToks(twice.log);
+  assert.ok(tk.filter(t => t === 257).length >= 4,
+    `replay: the 257-row step did not run pieced twice (${tk.join(',')})`);
+});
+
+// (e) declare at TP 2: the AR-overlap switch puts `overlap` 1 on every all_reduce (so the row resolves to
+// the narrow lane launch, ar_twoshot_8rank_exact_lane / _4rank_exact_lane) ONLY when it is on; with it off
+// (unset or 0) the declared graph is byte-identical to the switch-unset one (declared-graph neutrality).
+test('(e) TP2 declare, AR overlap: overlap=1 on the all_reduces only with the switch on; graph neutral off', () => {
+  const base = debugGraph(2, {});                       // both switches unset
+  const zero = debugGraph(2, {[AR]: '0'});              // overlap explicitly off
+  const on = debugGraph(2, {[AR]: '1'});                // overlap on (split off)
+  assert.equal(base.status, 0, base.text.slice(-800));
+  assert.equal(zero.status, 0, zero.text.slice(-800));
+  assert.equal(on.status, 0, on.text.slice(-800));
+  assert.equal(graphText(zero.text), graphText(base.text), 'the declared program changed with AR_OVERLAP=0');
+  // Every all_reduce declaration must carry overlap=1 with the switch on (not merely one): count the
+  // all_reduce headers and the overlap-tagged ones in the same declared graph.
+  const nAr = g => (g.match(/^all_reduce\b/gm) || []).length;
+  const nOverlap = g => (g.match(/all_reduce\b[^\n]*overlap=1/g) || []).length;
+  const gBase = graphText(base.text), gZero = graphText(zero.text), gOn = graphText(on.text);
+  assert.equal(nOverlap(gBase), 0, 'the switch-unset graph declares an overlap=1 all_reduce');
+  assert.equal(nOverlap(gZero), 0, 'the AR_OVERLAP=0 graph declares an overlap=1 all_reduce');
+  assert.ok(nAr(gOn) > 0, 'the ON graph declares no all_reduce at all');
+  assert.equal(nOverlap(gOn), nAr(gOn),
+    `AR_OVERLAP=1 tagged only ${nOverlap(gOn)} of ${nAr(gOn)} all_reduce declarations with overlap=1`);
+  // Which kernel row each tagged declaration resolves to is a serve-time selection (the graph dump prints the
+  // declared op, not the row); the eight-rank lane row's arithmetic is the wide row's (cArTsExact8Lane in
+  // libr4d/r4d_rows.cpp), and its grid is not separately measured on eight cards (tArTs8Lane).
 });

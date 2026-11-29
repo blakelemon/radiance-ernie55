@@ -6,6 +6,7 @@
  * properties of a call, and the entry point still rejects what it cannot run.
  */
 #include "../device/device.h"
+#include "../device/chain_budget.h"
 #include "registry.h"
 
 #include <algorithm>
@@ -387,6 +388,20 @@ Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, S
      * parameter is outside the tune cache's key, which was taken above. */
     if (r.row->chain && rad_dev_chain_enabled())
         r.geom.set_i("chain", 1);
+    /* CHAINBUDGET: a finite chained-work BLOCK budget is in force
+     * (RADIANCE_CHAIN_BUDGET_BLOCKS, core/device/chain_budget.h). It reaches the plugin as a launch
+     * parameter, since a plugin cannot read the host's environment, and it is set only where a
+     * block budget is finite: a run without one resolves exactly as before this packet, down to
+     * the geometry string. The eight-rank all-reduce's chained form requires it
+     * (libr4d/r4d_ar_entry.hip), which is what keeps a whole decode pass from being announced
+     * chained with nothing bounding it.
+     *
+     * Packets alone are not enough for that launch: a chained collective is the one packet whose
+     * blocks wait on another card, and a packet count bounds how many of them are announced, not
+     * how many blocks are resident and spinning (64 packets of 512 blocks is 32,768 blocks on
+     * 64 CUs). RADIANCE_CHAIN_BUDGET_PACKETS stays an optional second bound on every chained run. */
+    if (aql::chain_blocks_budgeted(aql::chain_budget()))
+        r.geom.set_i("chain_budget", 1);
 
     /* scratch_bytes stays 0: the scratch hook needs a RadArgs with the operand tensors, which the
      * builder owns and sizes the arena with. */

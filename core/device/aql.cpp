@@ -70,6 +70,7 @@
 #include <vector>
 
 #include "aql.h"
+#include "chain_budget.h"
 #include "directio.h"
 #include "rad_format.h"
 #include "../rad_internal.h"
@@ -654,6 +655,10 @@ struct Stream {
     /* Whether a collective's packet may still be running: one published since the last packet
      * whose barrier bit held it behind everything before (see "collectives on a shared card"). */
     bool            peer_inflight = false;
+    /* CHAINBUDGET (chain_budget.h): the chained blocks and chained packets issued since the last
+     * packet that kept the barrier bit. A chained packet that would take either past its budget
+     * keeps the bit instead, so the announced set of chained blocks is bounded. */
+    ChainCount      chain_cnt;
 
     void lock() {
         while (busy.exchange(true, std::memory_order_acquire))
@@ -1326,6 +1331,26 @@ inline bool card_shared(const Stream* s) {
     return s->ord < kMaxDevices && g_card_claims[s->ord].load(std::memory_order_relaxed) > 1;
 }
 
+/* The chained-work budget (chain_budget.h), read once, and announced once where it is finite: a
+ * run with a budget says so on every rank, a run without one prints nothing and decides nothing
+ * differently. */
+const ChainBudget& chain_budget_once() {
+    static const ChainBudget b = [] {
+        ChainBudget v = chain_budget();
+        if (chain_budget_finite(v)) {
+            /* The two knobs as text, an unset one as "unlimited" (not 2^64-1). */
+            char blocks[32], packets[32];
+            chain_budget_print(blocks, sizeof blocks, v.blocks);
+            chain_budget_print(packets, sizeof packets, v.packets);
+            RAD_WARN("device: chained-work budget: %s chained blocks and %s chained packets may be "
+                     "in flight between barriers (RADIANCE_CHAIN_BUDGET_BLOCKS, "
+                     "RADIANCE_CHAIN_BUDGET_PACKETS)", blocks, packets);
+        }
+        return v;
+    }();
+    return b;
+}
+
 /* The chain record of a chained launch (RadKernelChainFn) at `slot`: wait for the first `target`
  * chained blocks issued on `s`. `on` false writes a record no kernel accepts. */
 inline void chain_record(Stream* s, char* slot, bool on, uint64_t target) {
@@ -1353,6 +1378,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     s->prev_chained = false;
     s->plain_inflight = false;
     s->peer_inflight = false;
+    s->chain_cnt = ChainCount{};   /* CHAINBUDGET: a barrier packet ends the run */
     s->chain_frontier = s->chain_issued;
     s->frontier_open = false;
     if (out_idx) *out_idx = idx;
@@ -1434,17 +1460,39 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
      * the bit, since its completion must cover everything before it. */
-    const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && card_shared(s)));
+    bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
+                  !(s->peer_inflight && card_shared(s)));
+    /* Every chained packet's blocks, for the chain counter: the record of the packet behind this
+     * one waits for them whether or not this packet kept its bit, so the count advances on a
+     * chained packet that kept the bit exactly as it did before CHAINBUDGET (a chained packet that
+     * kept the bit is still a chained block the next one's wait is short of otherwise, and the
+     * kernel behind it would read what this one writes before it lands). Only a plain packet needs
+     * no count: blocks_of is three integer divisions and a plain dispatch (most of a pass) keeps
+     * its bit whatever the count says. */
+    const uint64_t blocks = chain ? blocks_of(p) : 0;
+    /* CHAINBUDGET: and a chained packet keeps the bit where issuing it would take the chained
+     * blocks or the chained packets since the last barrier past their budget. The packet then
+     * behaves exactly like a plain one for ordering -- it waits for everything before it -- and
+     * leaves the state a plain packet followed by a chained one leaves (see the report).
+     * chain_step is the whole rule, shared with the recorded path (PlayRun::put) and the host
+     * test: the block count goes in for every CHAINED packet, whatever the order rules said --
+     * a chained packet that keeps the bit for an order reason (a completion signal, a collective
+     * on a shared card) is the next run's anchor and counts its own blocks. Only a plain dispatch
+     * skips blocks_of (three integer divisions, and most of a pass). */
+    const ChainStep step = chain_step(s->chain_cnt, chain, blocks, keep,
+                                      chain_budget_once());
+    keep = step.keep;
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
-     * unless the ring or the host asked for this one. */
+     * unless the ring or the host asked for this one. `keep` is the POST-budget bit: a chained
+     * packet the budget just ordered keeps its acquire, as a packet that waits for everything
+     * before it needs (the recorded path's `ordered`, P0-4). */
     publish(s, idx,
             header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
                    bare && !keep && !asked ? HSA_FENCE_SCOPE_NONE : acq, rel, keep),
             setup);
     s->chain_frontier = s->chain_issued;
     s->frontier_open = !keep;
-    if (chain) s->chain_issued += blocks_of(p);
+    if (chain) s->chain_issued += step.blocks;
     s->prev_chained = chain;
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
     s->peer_inflight = keep ? t_peer : s->peer_inflight || t_peer;
@@ -1581,13 +1629,27 @@ struct PlayRun {
         /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
          * prologue waits for blocks that may be the collective's. */
         if (chain && s->peer_inflight && card_shared(s)) ordered = true;
+        /* CHAINBUDGET: the live path's rule (dispatch), through the same chain_step, on the played
+         * packet's own block count. The count and the packet sequence are the recorded pass's, so
+         * a replay decides as the pass did -- where the recorded path's order rules (overlap, a
+         * queue that moved) reach the same `ordered`, which they need not: a replay may barrier
+         * earlier, and a barrier is local, so that is safe. Ranks agree where their per-rank
+         * grids, their stream state and their card's claim count agree (blocks_of is a grid's
+         * blocks, ar8 clamps to the shard max). What has to agree across ranks is only that every
+         * rank runs a finite budget. The block count is the packet's own whatever `ordered` was
+         * before: an order-forced packet is the next run's anchor. */
+        const ChainStep step = chain_step(s->chain_cnt, chain, chain ? blocks_of(p) : 0, ordered,
+                                          chain_budget_once());
+        ordered = step.keep;
         if (stamp) {
             stamp->ordered = ordered;
             stamp->chained = chain;
         }
         /* Without the bit, a kernel that acquires for itself takes none from the packet
          * processor, unless the ring or the host asked for this one (see "the acquire of a
-         * chained launch"). */
+         * chained launch"). `ordered` here is the POST-budget bit (P0-4): a chained packet the
+         * budget just ordered keeps the bit and so keeps its acquire, which is what a packet that
+         * waits for everything before it needs. */
         const uint16_t h = header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
                                   chain && r.bare && !ordered && !asked ? HSA_FENCE_SCOPE_NONE : acq,
                                   rel, ordered);
@@ -1598,7 +1660,7 @@ struct PlayRun {
             s->chain_frontier = s->chain_issued;
             s->frontier_open = !ordered;
         }
-        if (chain) s->chain_issued += blocks_of(p);
+        if (chain) s->chain_issued += step.blocks;
         s->prev_chained = chain;
         s->plain_inflight = ordered ? !chain : s->plain_inflight || !chain;
         s->peer_inflight = ordered ? r.peer != 0 : s->peer_inflight || r.peer != 0;
@@ -1880,6 +1942,7 @@ int a_stream_create(RadStream* out, int high_priority) {
             r->prev_chained = false;
             r->plain_inflight = false;
             r->peer_inflight = false;
+            r->chain_cnt = ChainCount{};   /* CHAINBUDGET */
             *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
             _mm_sfence();
             {

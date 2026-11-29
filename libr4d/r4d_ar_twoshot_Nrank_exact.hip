@@ -34,6 +34,16 @@
 //    instead of in lockstep. 2 * pieces + 1 flag values, pieces + 1 steps reserved.
 // The words, their owners and their folds are the lockstep form's, so the bits are too.
 //
+// Two more launch options, both off by default and both set from the environment by
+// r4d_ar_entry.hip (R4D_AR8_WAKE, R4D_AR8_PEER_ORDER):
+//  * wake has a block's first lane store into every peer's wake word after the chain gate and
+//    before its first push/wait (r4d_ar_wide_wake), so the paths to all seven peers are awake;
+//    nothing reads the word and no handshake waits on it;
+//  * the peer order `near` visits the peers on this rank's own socket first (ranks 0-3 are one
+//    group, 4-7 the other) and the others after, ascending inside each group, instead of ascending
+//    rank (the ring form's rotation from rank + 1). It changes only the order of phase 1's remote
+//    stores: which word goes to which owner, and the ascending-rank fold, do not depend on it.
+//
 // Shares the wide family's flag/seq/scratch set (r4d_ar_wide.h): it publishes in the 2*seq flag
 // space plus the 2s-1 half-step (with pieces: pieces+1 values from 2s-1 on, after reserving one
 // step a piece), so one buffer set can carry any mix of one-shot and two-shot launches. The slot
@@ -58,7 +68,10 @@ struct R4DArShardOff {
 // PIECED false fixes pieces at 1, so the unpipelined launch keeps the straight-line kernel.
 // CHAIN: the chained form's wait (before the sequence take, so a block of the next launch on the
 // instance never starts ahead of this one's) and add (r4d_chain.h); no block returns early.
-template <typename T, int LANES, int WS, bool PIECED, int FORM, bool CHAIN>
+// WAKE: after the chain wait, the block's first lane stores into every peer's wake word before
+// the first push/wait (r4d_ar_wide_wake); nothing reads it. NEAR: phase 1 visits this rank's
+// socket first (r4d_ar_entry.hip's R4D_AR8_PEER_ORDER); the fold and shard table do not depend on it.
+template <typename T, int LANES, int WS, bool PIECED, int FORM, bool CHAIN, bool WAKE, bool NEAR>
 __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
@@ -66,6 +79,11 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr, int pieces_arg, long long* tl_all) {
   if (CHAIN) r4d_chain_wait();
+  /* No block returns early below. Put the wake after the chain gate, so a chained launch cannot
+   * touch a peer before this launch has finished, and before the first push/handshake. Thread 0's
+   * release (or release-fenced) flag publish in that handshake is sequenced after the relaxed
+   * wake; no peer reset/free can overtake the completed launch's handshakes. */
+  if constexpr (WAKE) r4d_ar_wide_wake<WS>(peers);
   constexpr int NPEERS = WS - 1;
   const int pieces = PIECED ? pieces_arg : 1;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -104,11 +122,14 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
                          : (my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16);
   int4* my_out = out4 + (size_t)R4D_TS_OFF(rank);
 
+  // Phase 1's visit order is the shared r4d_ar_wide_peer_at: ascending (ring rotates from rank+1),
+  // or with NEAR at eight ranks own socket first. Only the remote-store order changes; owner,
+  // slot addressing, shard table and ascending-rank fold are exactly the option-off kernel's.
   // phase 1: my contribution to each peer-owned shard -> owner's region A
   auto push1 = [&](int j) {
     const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
     for (int i = 0; i < NPEERS; ++i) {
-      const int p = FORM == R4D_AR8_FORM_LOCKSTEP ? i : (i + rank) % NPEERS;
+      const int p = r4d_ar_wide_peer_at(rank, i, WS, FORM, NEAR);
       const int owner = peers.rank[p];
       const int4* s1 = in4 + (size_t)R4D_TS_OFF(owner);
       int4* dst = pa[p];
@@ -239,12 +260,8 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
 // us at the plain lane launch (2 x 256) against 996 us coded at 4 x 1024, with the GEMM beside it
 // 746 -> 724 us. Below 1024 threads a launch codes too slowly (2 x 256: 2492 us).
 struct R4dArcRegion { unsigned* packed; unsigned* bases; int4* shadow; };
-__host__ __device__ constexpr size_t r4d_arc_shadow_off(long SL) {
-  return ((size_t)12 * SL + (size_t)SL / 8 + 15) & ~(size_t)15;
-}
-__host__ __device__ constexpr size_t r4d_arc_region_bytes(long SL) {
-  return (r4d_arc_shadow_off(SL) + (size_t)16 * SL + 255) & ~(size_t)255;
-}
+// r4d_arc_shadow_off / r4d_arc_region_bytes live in r4d_ar_shards.h (via r4d_ar_wide.h): the slot
+// sizer needs the same region size, and the header is HIP-free so the host selftest can call it.
 __device__ __forceinline__ R4dArcRegion r4d_arc_region(const void* p, int SL) {
   char* b = (char*)p;
   return R4dArcRegion{(unsigned*)b, (unsigned*)(b + (size_t)12 * SL), (int4*)(b + r4d_arc_shadow_off(SL))};
@@ -388,13 +405,13 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
     unsigned int* gate_ctr, int pieces_arg, long long* tl_all
 #define R4D_ARTS_ARGS in4, peers, my_base, my_flags, out4, seq_ctrs, sh, slot_stride16, rank,    \
     drain, acq, pub, gate, gate_ctr, pieces_arg, tl_all
-template <typename T, int LANES, int WS, bool PIECED, int FORM>
+template <typename T, int LANES, int WS, bool PIECED, int FORM, bool WAKE = false, bool NEAR = false>
 __global__ void r4d_ar_twoshot_wide_exact_kernel(R4D_ARTS_PARAMS) {
-  r4d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, false>(R4D_ARTS_ARGS);
+  r4d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, false, WAKE, NEAR>(R4D_ARTS_ARGS);
 }
-template <typename T, int LANES, int WS, bool PIECED, int FORM>
+template <typename T, int LANES, int WS, bool PIECED, int FORM, bool WAKE = false, bool NEAR = false>
 __global__ void r4dchain_ar_twoshot_wide_exact(R4D_ARTS_PARAMS) {
-  r4d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, true>(R4D_ARTS_ARGS);
+  r4d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, true, WAKE, NEAR>(R4D_ARTS_ARGS);
 }
 #undef R4D_ARTS_ARGS
 #undef R4D_ARTS_PARAMS
@@ -424,8 +441,17 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
                               long out, long n_elem, long dtype, long rank, long stream_i,
                               long nblocks, long nthreads, long drain, long acq, long pub,
                               long gate, long gate_ctr, const int* shard_weights,
-                              long pieces, long timeline, long form, bool chain = false) {
+                              long pieces, long timeline, long form, bool chain = false,
+                              int wake = 0, int peer_order = R4D_AR8_PEER_RANK,
+                              unsigned maxb = R4D_AR_WIDE_MAX_BLOCKS) {
   constexpr int NPEERS = WS - 1;
+  /* The two launch options are eight-rank only (r4d_ar_entry.hip reads them from the environment);
+   * at three and four ranks the body is instantiated without them. The wake also needs the flag
+   * area's own capacity (r4d_ar_wake_allowed, r4d_ar_wide.h): its store is the fixed word
+   * r4d_ar_wide_wake_word<WS>(), which is this instance's wake word only at that capacity. The
+   * chained form's gate already waits for the previous launch, so it never wakes. */
+  const bool wake_on = r4d_ar_wake_allowed(WS, maxb, chain, wake != 0);
+  const bool near_first = peer_order == R4D_AR8_PEER_NEAR && WS == 8;
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("all_reduce: rank " + std::to_string(rank) +
                              " out of range for the " + std::to_string(WS) +
@@ -495,34 +521,61 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
   // (block, source rank), seq a handshake and a parity word per block of capacity (r4d_ar_seq.h).
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
   const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  // The shared layout reserves maxb*WS flags, 2*maxb check words and the 16-word tail. Only the
+  // wake needs anything behind this launch's flags; take the max so a hypothetical nb > maxb can
+  // never make the extent check smaller than the flags themselves.
+  const long wake_bytes = wake_on
+                              ? (long)(r4d_ar_wide_wake_word<WS>() + 1u) * (long)sizeof(unsigned int)
+                              : 0;
+  const long flag_need = flag_bytes > wake_bytes ? flag_bytes : wake_bytes;
   r4d_ar_check_extent(my_scratch, slot_bytes, "all_reduce", "my_scratch");
-  r4d_ar_check_extent(my_flags, flag_bytes, "all_reduce", "my_flags");
+  r4d_ar_check_extent(my_flags, flag_need, "all_reduce", "my_flags");
   r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
                       "all_reduce", "seq_ctrs");
   for (int i = 0; i < NPEERS; ++i) {
     r4d_ar_check_extent(peer_scratch[i], slot_bytes, "all_reduce", "peer scratch");
-    r4d_ar_check_extent(peer_flags[i], flag_bytes, "all_reduce", "peer flags");
+    r4d_ar_check_extent(peer_flags[i], flag_need, "all_reduce", "peer flags");
   }
 
   hipStream_t st = (hipStream_t)stream_i;
-#define R4D_AR_TS_LAUNCH_F(T, LN, P, F)                                               \
-  (chain ? r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F>                            \
-         : r4d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F>)<<<nb, nt, 0, st>>>(     \
-      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,      \
-      (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,                    \
-      (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                    \
+#define R4D_AR_TS_LAUNCH_F(T, LN, P, F, W, N)                                             \
+  (chain ? r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F, W, N>                          \
+         : r4d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F, W, N>)<<<nb, nt, 0, st>>>(   \
+      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,        \
+      (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,                      \
+      (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                      \
       (unsigned int*)gate_ctr, np, (long long*)timeline)
 #define R4D_AR_TS_LAUNCH_P(T, LN, P)                                                  \
   do {                                                                                \
     if constexpr (WS == 8) {                                                          \
       if (form == R4D_AR8_FORM_RING)                                                  \
-        R4D_AR_TS_LAUNCH_F(T, LN, P, R4D_AR8_FORM_RING);                              \
+        R4D_AR_TS_LAUNCH_WN(T, LN, P, R4D_AR8_FORM_RING);                             \
       else if (form == R4D_AR8_FORM_SPLIT)                                            \
-        R4D_AR_TS_LAUNCH_F(T, LN, P, R4D_AR8_FORM_SPLIT);                             \
+        R4D_AR_TS_LAUNCH_WN(T, LN, P, R4D_AR8_FORM_SPLIT);                            \
       else                                                                            \
-        R4D_AR_TS_LAUNCH_F(T, LN, P, R4D_AR8_FORM_LOCKSTEP);                          \
+        R4D_AR_TS_LAUNCH_WN(T, LN, P, R4D_AR8_FORM_LOCKSTEP);                         \
     } else {                                                                          \
-      R4D_AR_TS_LAUNCH_F(T, LN, P, R4D_AR8_FORM_LOCKSTEP);                            \
+      R4D_AR_TS_LAUNCH_WN(T, LN, P, R4D_AR8_FORM_LOCKSTEP);                           \
+    }                                                                                 \
+  } while (0)
+// The chained launch keeps exactly its pre-option instantiations: the chain branch selects only
+// <..., false, false>, for every form and P. Only the non-chain branch expands the four options at
+// eight ranks; below eight ranks it is the same single both-off instantiation as before.
+#define R4D_AR_TS_LAUNCH_WN(T, LN, P, F)                                              \
+  do {                                                                                \
+    if (chain) {                                                                      \
+      R4D_AR_TS_LAUNCH_F(T, LN, P, F, false, false);                                  \
+    } else if constexpr (WS == 8) {                                                   \
+      if (wake_on) {                                                                  \
+        if (near_first) R4D_AR_TS_LAUNCH_F(T, LN, P, F, true, true);                  \
+        else            R4D_AR_TS_LAUNCH_F(T, LN, P, F, true, false);                 \
+      } else {                                                                        \
+        if (near_first) R4D_AR_TS_LAUNCH_F(T, LN, P, F, false, true);                 \
+        else            R4D_AR_TS_LAUNCH_F(T, LN, P, F, false, false);                \
+      }                                                                               \
+    } else {                                                                          \
+      (void)near_first;   /* both options are eight-rank only */                      \
+      R4D_AR_TS_LAUNCH_F(T, LN, P, F, false, false);                                  \
     }                                                                                 \
   } while (0)
 #define R4D_AR_TS_LAUNCH(T, LN)                                                       \
@@ -536,6 +589,7 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
   else throw std::runtime_error("all_reduce: bad dtype");
 #undef R4D_AR_TS_LAUNCH
 #undef R4D_AR_TS_LAUNCH_P
+#undef R4D_AR_TS_LAUNCH_WN
 #undef R4D_AR_TS_LAUNCH_F
 }
 
@@ -616,12 +670,23 @@ void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
     peers.rank[i] = (i < (int)rank) ? i : i + 1;
   }
   hipStream_t st = (hipStream_t)stream;
-  (chain ? r4dchain_ar_twoshot_coded<WS> : r4d_ar_twoshot_coded_kernel<WS>)<<<nb, nt, 0, st>>>(
-      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
-      (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
-      (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+  /* The chained form is a different kernel object, so the launch is an explicit branch: a
+   * ternary of two __global__ functions decays to a pointer before <<<>>>, which hipcc need not
+   * accept. */
+  if (chain)
+    r4dchain_ar_twoshot_coded<WS><<<nb, nt, 0, st>>>(
+        (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+        (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+        (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+  else
+    r4d_ar_twoshot_coded_kernel<WS><<<nb, nt, 0, st>>>(
+        (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+        (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+        (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
 }
 
+/* The eight-rank launch with the two options pinned (declared in r4d_ar_wide.h and defined
+ * below); r4d_ar_entry.hip passes what it reads from R4D_AR8_WAKE / R4D_AR8_PEER_ORDER. */
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -632,20 +697,50 @@ void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long nblocks, long nthreads, long drain, long acq, long pub,
                                 const int* shard_weights, long pieces, long timeline,
                                 long form) {
+  r4d_ar_twoshot_8rank_exact_opt(peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3,
+                                 peer_scratch4, peer_scratch5, peer_scratch6, peer_flags0,
+                                 peer_flags1, peer_flags2, peer_flags3, peer_flags4, peer_flags5,
+                                 peer_flags6, my_scratch, my_flags, seq_ctrs, slot_stride16, inp,
+                                 out, n_elem, dtype, rank, stream, nblocks, nthreads, drain, acq,
+                                 pub, shard_weights, pieces, timeline, form, 0,
+                                 R4D_AR8_PEER_RANK, R4D_AR_WIDE_MAX_BLOCKS, 0L);
+}
+
+/* The same launch with the options pinned (r4d_ar_entry.hip reads R4D_AR8_WAKE and
+ * R4D_AR8_PEER_ORDER once and passes them here, with ar_chain's answer): `wake` a block's first
+ * lane stores into every peer's wake word before it waits, `peer_order` R4D_AR8_PEER_NEAR visits
+ * this rank's socket first, `chain` selects the chained form at a decode-sized message. The two
+ * launch options change only when the remote stores go out, never which word goes where or the
+ * ascending-rank fold, so the bits are the plain launch's. */
+void r4d_ar_twoshot_8rank_exact_opt(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                    long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                                    long peer_scratch6, long peer_flags0, long peer_flags1,
+                                    long peer_flags2, long peer_flags3, long peer_flags4,
+                                    long peer_flags5, long peer_flags6, long my_scratch,
+                                    long my_flags, long seq_ctrs, long slot_stride16, long inp,
+                                    long out, long n_elem, long dtype, long rank, long stream,
+                                    long nblocks, long nthreads, long drain, long acq, long pub,
+                                    const int* shard_weights, long pieces, long timeline,
+                                    long form, int wake, int peer_order, unsigned maxb,
+                                    long chain) {
   const long ps[7] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3,
                       peer_scratch4, peer_scratch5, peer_scratch6};
   const long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
                       peer_flags4, peer_flags5, peer_flags6};
-  /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
+  /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. `maxb` is the
+   * flag area's own capacity, which the wake's fixed word needs (r4d_ar_wake_allowed). `chain` is
+   * the entry's ar_chain: the chained form at a decode-sized message, the plain launch above it. */
   ar_twoshot_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                        dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L,
-                       shard_weights, pieces, timeline, form);
+                       shard_weights, pieces, timeline, form, chain != 0, wake, peer_order, maxb);
 }
 
 /* The eight-rank coded form: the four-rank launcher's checks and launch at WS = 8 (the kernel body
  * is generic in WS), plus the extent checks the plain launcher makes. Even shards of whole waves
- * only (r4d_ar_twoshot_coded_ok with world 8: n_elem a multiple of 2048); no weights, no pieces,
- * no chain. The words, owners and folds are the plain form's, so the bits are too. */
+ * only (r4d_ar_twoshot_coded_ok with world 8: n_elem a multiple of 2048); no weights, no pieces.
+ * `chain` selects the chained form (r4d_chain.h) at a decode-sized message, as the four-rank coded
+ * entry does; the entry's size gate keeps a prefill chunk plain. The words, owners and folds are
+ * the plain form's, so the bits are too. */
 void r4d_ar_twoshot_8rank_exact_coded(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                       long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                       long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -653,7 +748,8 @@ void r4d_ar_twoshot_8rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
                                       long peer_flags5, long peer_flags6, long my_scratch,
                                       long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                       long out, long n_elem, long rank, long stream,
-                                      long nblocks, long nthreads, long drain, long acq, long pub) {
+                                      long nblocks, long nthreads, long drain, long acq, long pub,
+                                      long chain) {
   constexpr int WS = 8;
   if (!r4d_ar_twoshot_coded_ok(n_elem, 0, WS, slot_stride16))
     throw std::runtime_error("all_reduce (coded): message or slot outside the coded form");
@@ -689,8 +785,15 @@ void r4d_ar_twoshot_8rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
     r4d_ar_check_extent(pf[i], flag_bytes, "all_reduce", "peer flags");
   }
   hipStream_t st = (hipStream_t)stream;
-  r4d_ar_twoshot_coded_kernel<WS><<<nb, nt, 0, st>>>(
-      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
-      (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
-      (int)pub, (long long*)nullptr, (unsigned int*)nullptr);
+  /* An explicit branch, not a ternary of two __global__ functions (see the four-rank entry). */
+  if (chain)
+    r4dchain_ar_twoshot_coded<WS><<<nb, nt, 0, st>>>(
+        (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+        (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+        (int)pub, (long long*)nullptr, (unsigned int*)nullptr);
+  else
+    r4d_ar_twoshot_coded_kernel<WS><<<nb, nt, 0, st>>>(
+        (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
+        (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+        (int)pub, (long long*)nullptr, (unsigned int*)nullptr);
 }

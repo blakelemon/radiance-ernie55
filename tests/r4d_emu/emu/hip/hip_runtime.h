@@ -300,6 +300,10 @@ struct EmuLaunchRec {
     std::function<void()> replay;
 };
 extern bool (*emu_launch_tap)(EmuLaunchRec&);
+/* A test that needs every launch of a run, not only the last (emu_last_kernel): a hook set to this
+ * is called with each entry name as R4D_EMIT / hipLaunchKernelGGL launches it, in order. Null by
+ * default, so no other test pays for it. */
+extern void (*emu_launch_log)(const char* name);
 template <typename A>
 void emu_launch(void (*k)(A), dim3 g, dim3 b, A a) {
     if (emu_launch_tap) {
@@ -328,6 +332,7 @@ int emu_emit(const char* name, void (*k)(P...), dim3 g, dim3 b, size_t lds, cons
     };
     Call c{k, std::tuple<P...>(static_cast<P>(a)...)};
     emu_last_kernel = name;
+    if (emu_launch_log) emu_launch_log(name);
     emu_run_grid(g, b, &Call::run, &c, lds);
     return 0;
 }

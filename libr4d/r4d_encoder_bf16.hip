@@ -416,13 +416,32 @@ __global__ __launch_bounds__(kThreads) void narrow_f16_kernel(
 
 // ---------------------------------------------------------------------------- cast f32 -> bf16
 // ref_cast: the value rounded to nearest even once.
-__global__ __launch_bounds__(kThreads) void narrow_bf16_kernel(
+/* The body of either form, a __device__ function because it returns early (a column past n); every
+ * block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry brackets the
+ * call rather than the body bracketing itself. */
+__device__ __forceinline__ void narrow_bf16_body(
     const float* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t x_ld,
     uint32_t y_ld, uint32_t M) {
     const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
     if (i >= n) return;
     for (uint32_t m = blockIdx.y; m < M; m += gridDim.y)
         y[(size_t)m * y_ld + i] = f32_to_bf16(x[(size_t)m * x_ld + i]);
+}
+
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a thread that returns early still
+ * reaches the add exactly once. */
+__global__ __launch_bounds__(kThreads) void narrow_bf16_kernel(
+    const float* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t x_ld,
+    uint32_t y_ld, uint32_t M) {
+    narrow_bf16_body(x, y, n, x_ld, y_ld, M);
+}
+__global__ __launch_bounds__(kThreads) void r4dchain_narrow_bf16(
+    const float* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t x_ld,
+    uint32_t y_ld, uint32_t M) {
+    r4d_chain_wait();
+    narrow_bf16_body(x, y, n, x_ld, y_ld, M);
+    r4d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- the audio tower
@@ -999,13 +1018,20 @@ extern "C" int r4d_narrow_bf16_f16(long x, long y, int M, int n, int x_ld, int y
 }
 
 extern "C" int r4d_narrow_f32_bf16(long x, long y, int M, int n, int x_ld, int y_ld,
-                                   long stream) {
+                                   long stream, bool chain) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
-    hipLaunchKernelGGL(narrow_bf16_kernel,
-                       dim3((uint32_t)((n + kThreads - 1) / kThreads), grid_rows(M)),
-                       dim3(kThreads), 0, (hipStream_t)stream, (const float*)x, (uint16_t*)y,
-                       (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)M);
+    const dim3 grid((uint32_t)((n + kThreads - 1) / kThreads), grid_rows(M));
+    /* The chained entry at decode heights (r4d_chain.h), where the row's `chain` parameter is set
+     * and the row gate (r4d_chain_rows_ok, applied by the caller) admits the row count. */
+    if (chain)
+        hipLaunchKernelGGL(r4dchain_narrow_bf16, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                           (const float*)x, (uint16_t*)y, (uint32_t)n, (uint32_t)x_ld,
+                           (uint32_t)y_ld, (uint32_t)M);
+    else
+        hipLaunchKernelGGL(narrow_bf16_kernel, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                           (const float*)x, (uint16_t*)y, (uint32_t)n, (uint32_t)x_ld,
+                           (uint32_t)y_ld, (uint32_t)M);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -1437,8 +1463,12 @@ extern "C" int r4d_rad_cast_bf16(const RadArgs* a, RadStream s) {
     const long long x_ld = r4d_rows_pitch(x, n, &Mx);
     if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
+    /* The chained entry at decode heights (r4d_chain.h): the row cast_f32_bf16 is in kChained
+     * (r4d_rows.cpp), so where chaining is on the engine resolves this launch with `chain` 1. Above
+     * the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::FLAT);
     return enc_status(r4d_narrow_f32_bf16(r4d_addr(x), r4d_addr(y), (int)M, (int)n, (int)x_ld,
-                                          (int)y_ld, (long)(uintptr_t)s));
+                                          (int)y_ld, (long)(uintptr_t)s, ch));
 }
 
 /* ------------------------------------------------------------------ the audio tower */

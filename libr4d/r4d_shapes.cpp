@@ -966,15 +966,54 @@ extern "C" int r4d_shape_ernie_mla_sparse_attn(const RadParam* p, int n_p, int o
 }
 extern "C" int r4d_shape_ernie_mla_latent_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), L = pi(p, n_p, "latent_dim"), R = pi(p, n_p, "rope_dim"), bs = pi(p, n_p, "block_size"),
-                  qb = pi(p, n_p, "quant_block", 128);
+                  qb = pi(p, n_p, "quant_block", 128), sw = pi(p, n_p, "split_world", 1), sr = pi(p, n_p, "split_rank", 0);
     const char* lay = rad_param_gets(p, n_p, "kv_layout", nullptr);
     const int lb = lay && !std::strcmp(lay, "i10_ds_mla") ? 2 : lay && !std::strcmp(lay, "i12_ds_mla") ? 4 : lay && !std::strcmp(lay, "bf16_ds_mla") ? 8 : 0;   /* low bits of the integer rows */
     const int64_t lob = lb ? L * lb / 8 : 0;   /* packed low-bit bytes */
     if (M < 1 || L < 1 || L > 2048 || R < 1 || bs < 1 || qb < 1 || L % qb || (lb && (qb * lb) % 8)) return RAD_E_UNSUPPORTED;
+    const int64_t rowbytes = L + lob + 4 * (L / qb) + 2 * R;
+    /* token split: the same refusals as libref's shape callback (libref/ref_shapes.cpp), in the same order */
+    if (sw < 1 || sr < 0 || sr >= sw || bs % sw || rowbytes % sw) return RAD_E_UNSUPPORTED;
     const int64_t nb = (M + bs - 1) / bs + 2;
     const RadOpdDesc l[] = {
         opd((uint32_t)RAD_BF16, M, L + R), opd_idx(M, 0, nb * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
-        opd((uint32_t)RAD_U8, nb, 1, bs, L + lob + 4 * (L / qb) + 2 * R)
+        opd((uint32_t)RAD_U8, nb, 1, bs, rowbytes / sw)
+    };
+    R4D_PICK(l);
+}
+/* ernie_latent_need: slots [M, width] drawn over the whole cache, need [world * cap] with cap = M * width (the distinct slots of one
+ * owner never exceed the row band, so this is always enough), sl2 [M, width]. block_size (REQUIRED, 1..64 and a multiple of world),
+ * max_ctx and max_seqs (absent = 0) describe the device kernel's scratch, not libref's shapes, but the launch path refuses the same
+ * geometry (world 2/4/8, block_size 1..64), so this callback must too -- it may not report a shape the launcher invariably refuses. */
+extern "C" int r4d_shape_ernie_latent_need(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), width = pi(p, n_p, "width"), world = pi(p, n_p, "world", 1),
+                  bs = pi(p, n_p, "block_size", 0), max_ctx = pi(p, n_p, "max_ctx", 0),
+                  max_seqs = pi(p, n_p, "max_seqs", 0);
+    if (M < 1 || width < 1 || (world != 2 && world != 4 && world != 8)) return RAD_E_UNSUPPORTED;
+    if (bs < 1 || bs > 64 || bs % world != 0 || max_ctx < 0 || max_seqs < 0) return RAD_E_UNSUPPORTED;
+    /* the launcher's int band bound (r4d_ernie_mla.hip: M > INT32_MAX / width || cap > INT32_MAX || world * cap > INT32_MAX): the
+     * slots and sl2 rows are M * width, but the need operand is world * M * width, so the band must hold for the need length too --
+     * M * width <= INT32_MAX is not enough (M 1, width 2^28, world 8 gives a need length of 2^31, which the launcher refuses). */
+    if (M > INT32_MAX / width || M * width > INT32_MAX / world) return RAD_E_UNSUPPORTED;
+    const int64_t cap = M * width;
+    const RadOpdDesc l[] = {
+        opd_idx(M, width, 640, -1, 0),                  /* slots: physical slots in [0, 640) */
+        opd_idx(world * cap, 0, 0, -1, 0),              /* need, OUT */
+        opd_idx(M, width, 0, -1, 0),                    /* sl2, OUT */
+        opd((uint32_t)RAD_I32, world),                  /* lp_cnt, OUT: owner o's distinct-slot count */
+        opd_none()                                      /* cache -- optional (absent = the bitmap covers every page id) */
+    };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_ernie_latent_pack(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t world = pi(p, n_p, "world", 1), rank = pi(p, n_p, "rank", 0), bs = pi(p, n_p, "block_size", 0);
+    if (world < 1 || rank < 0 || rank >= world || bs < 1 || bs % world != 0) return RAD_E_UNSUPPORTED;
+    const int64_t pages = 2, cap = bs, Rw = 16;
+    const RadOpdDesc l[] = {
+        opd_idx(world * cap, 0, 0, rank),                /* need: the segment all of slot `rank` (owned by this rank) */
+        opd((uint32_t)RAD_U8, pages, 1, bs, Rw),         /* cache, the split layer */
+        opd((uint32_t)RAD_U8, cap, Rw * world),          /* send */
+        opd_none()                                       /* lp_cnt -- optional (absent = the whole segment) */
     };
     R4D_PICK(l);
 }
@@ -1688,8 +1727,13 @@ extern "C" int r4d_shape_all_gather(const RadParam* p, int n_p, int operand,
     const int64_t world = pi(p, n_p, "world_size");
     const uint32_t D = dt_act(p, n_p, "dtype");
     /* `row` absent: the message is one row and `y` the plain concatenation, rank r's slice at
-     * r * numel. The row-interleaved form has the same extent, so this covers both. */
-    const RadOpdDesc l[] = { opd(D, numel), opd(D, world * numel) };
+     * r * numel. The row-interleaved form has the same extent, so this covers both.
+     * A u8 instance's slot may be capped (R4D_AG_SLOT_MAX_BYTES) and the launch then issued a chunk
+     * at a time (r4d_ar_gather_chunk.h); the operands are the whole message's either way, so the
+     * descriptor is the cap's to leave alone.
+     * `counts` is optional (i32 [world], the element count each rank contributes); absent, the
+     * whole message moves. It never changes the extents, only how many elements a launch copies. */
+    const RadOpdDesc l[] = { opd(D, numel), opd(D, world * numel), opd_none() };
     R4D_PICK(l);
 }
 

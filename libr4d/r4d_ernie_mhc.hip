@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "r4d_ernie_common.h"
+#include "r4d_chain.h"
 #include "r4d_plugin.h"
 
 namespace r4d_ernie_mhc {
@@ -49,10 +50,15 @@ __device__ __forceinline__ void store_x(const MhcPreArgs& A, long long idx, floa
 
 /* ------------------------------------------------------------------ 2-stage fast path (bf16 contiguous) */
 
+/* The bodies of the four kernels of ernie_mhc_pre / ernie_mhc_pre_rms, __device__ functions because
+ * every one of them returns early somewhere (a row past M, a coefficient past mix); every block has
+ * to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entries bracket the call rather
+ * than the body bracketing itself. The plain entries inline the body and are the code this file has
+ * always emitted. */
 /* Stage 1 (decode / rows < 4): reuse each h load across four coefficients.
  * At hc=4, n=4096 the vector path has 16 chunks x 7 coefficient groups. */
 template <bool Vec8>
-__global__ __launch_bounds__(128) void ernie_mhc_partial_decode4_kernel(MhcPartialArgs A) {
+__device__ __forceinline__ void mhc_partial_decode4_body(MhcPartialArgs A) {
     __shared__ float smem[4][4];
     const int chunk = (int)blockIdx.x, j0 = (int)blockIdx.y * 4, row = (int)blockIdx.z;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -112,10 +118,21 @@ __global__ __launch_bounds__(128) void ernie_mhc_partial_decode4_kernel(MhcParti
     }
 }
 
+template <bool Vec8>
+__global__ __launch_bounds__(128) void ernie_mhc_partial_decode4_kernel(MhcPartialArgs A) {
+    mhc_partial_decode4_body<Vec8>(A);
+}
+template <bool Vec8>
+__global__ __launch_bounds__(128) void r4dchain_ernie_mhc_partial_decode4(MhcPartialArgs A) {
+    r4d_chain_wait();
+    mhc_partial_decode4_body<Vec8>(A);
+    r4d_chain_done();
+}
+
 /* Stage 1 (prefill / rows >= 4): 4 token rows x 4 coefficients per block,
  * reading fn once per 4 rows and h once per 4 coefficients. */
 template <bool Vec4>
-__global__ __launch_bounds__(128) void ernie_mhc_partial_rows4_coeff4_kernel(MhcPartialArgs A) {
+__device__ __forceinline__ void mhc_partial_rows4_coeff4_body(MhcPartialArgs A) {
     __shared__ float sums[4][4][4];
     const int chunk = (int)blockIdx.x;
     const int first_j = (int)blockIdx.y * 4;
@@ -192,6 +209,17 @@ __global__ __launch_bounds__(128) void ernie_mhc_partial_rows4_coeff4_kernel(Mhc
     }
 }
 
+template <bool Vec4>
+__global__ __launch_bounds__(128) void ernie_mhc_partial_rows4_coeff4_kernel(MhcPartialArgs A) {
+    mhc_partial_rows4_coeff4_body<Vec4>(A);
+}
+template <bool Vec4>
+__global__ __launch_bounds__(128) void r4dchain_ernie_mhc_partial_rows4_coeff4(MhcPartialArgs A) {
+    r4d_chain_wait();
+    mhc_partial_rows4_coeff4_body<Vec4>(A);
+    r4d_chain_done();
+}
+
 __device__ __forceinline__ void mhc_collapse_add8(float (&v)[8], const uint16_t* h, float pre) {
     const uint4 hq = *reinterpret_cast<const uint4*>(h);
     const uint32_t w[4] = {hq.x, hq.y, hq.z, hq.w};
@@ -223,7 +251,7 @@ __device__ __forceinline__ float mhc_finish_rms_inv(float xsq, float* wave_sums,
 
 /* Stage 2: reduce partials -> ERNIE norm (eps OUTSIDE sqrt) -> Sinkhorn (wave0 warp-shuffle for hc=4)
  * -> vectorized uint4 collapse (+ single-pass register-cached fused RMSNorm for n <= 4096). */
-__global__ __launch_bounds__(256) void ernie_mhc_finish_kernel(MhcPreArgs A) {
+__device__ __forceinline__ void mhc_finish_body(MhcPreArgs A) {
     __shared__ float smem[8];
     __shared__ float coeff_s[80];
     __shared__ float pre_s[8];
@@ -434,8 +462,17 @@ __global__ __launch_bounds__(256) void ernie_mhc_finish_kernel(MhcPreArgs A) {
     }
 }
 
+__global__ __launch_bounds__(256) void ernie_mhc_finish_kernel(MhcPreArgs A) {
+    mhc_finish_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_mhc_finish(MhcPreArgs A) {
+    r4d_chain_wait();
+    mhc_finish_body(A);
+    r4d_chain_done();
+}
+
 /* ------------------------------------------------------------------ general fallback kernel */
-__global__ void ernie_mhc_pre_kernel(MhcPreArgs A) {
+__device__ __forceinline__ void mhc_pre_body(MhcPreArgs A) {
     __shared__ float smem[8];
     __shared__ float coeff_s[80]; /* max hc=8 -> mix=80 */
     __shared__ float pre_s[8];
@@ -540,6 +577,15 @@ __global__ void ernie_mhc_pre_kernel(MhcPreArgs A) {
     }
 }
 
+__global__ void ernie_mhc_pre_kernel(MhcPreArgs A) {
+    mhc_pre_body(A);
+}
+__global__ void r4dchain_ernie_mhc_pre(MhcPreArgs A) {
+    r4d_chain_wait();
+    mhc_pre_body(A);
+    r4d_chain_done();
+}
+
 /* ------------------------------------------------------------------ ernie_mhc_head */
 struct MhcHeadArgs {
     const uint16_t *h;
@@ -551,7 +597,11 @@ struct MhcHeadArgs {
 };
 static_assert(sizeof(MhcHeadArgs) <= 512, "MhcHeadArgs exceeds AQL kernarg limit");
 
-__global__ void ernie_mhc_head_kernel(MhcHeadArgs A) {
+/* The body of either form, a __device__ function because it returns early (a row past rows); every
+ * block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry brackets the
+ * call rather than the body bracketing itself. The plain entry is the code this file has always
+ * emitted, with the body inlined into it. */
+__device__ __forceinline__ void mhc_head_body(MhcHeadArgs A) {
     __shared__ float smem[8];
     __shared__ float gate_s[8];
     const int r = (int)blockIdx.x, tid = (int)threadIdx.x;
@@ -584,6 +634,18 @@ __global__ void ernie_mhc_head_kernel(MhcHeadArgs A) {
         for (int j = 0; j < hc; ++j) v += gate_s[j] * bf2f(A.h[hb + (long long)(j * A.n + i) * A.hs]);
         A.x[xb + (long long)i * A.xs] = f2bf(v);
     }
+}
+
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a block that returns early still
+ * reaches the add exactly once. */
+__global__ void ernie_mhc_head_kernel(MhcHeadArgs A) {
+    mhc_head_body(A);
+}
+__global__ void r4dchain_ernie_mhc_head(MhcHeadArgs A) {
+    r4d_chain_wait();
+    mhc_head_body(A);
+    r4d_chain_done();
 }
 
 static int launch_mhc_pre(const RadArgs* a, RadStream stream, bool fused) {
@@ -663,6 +725,12 @@ static int launch_mhc_pre(const RadArgs* a, RadStream stream, bool fused) {
                         (!fused || !operands_overlap(x, *gain));
     const bool use_2stage = contig && width >= kChunkCols && chunks <= max_chunks;
 
+    /* The chained forms at decode heights (r4d_chain.h): every launch of the op -- the partials and
+     * the finish over them, or the single-launch fallback -- so a chain record brackets the whole
+     * pre-collapse whichever form the geometry resolves to. The row ernie_mhc_pre_rms_bf16 is in
+     * kChained (r4d_rows.cpp) on that condition; above the family's row limit (r4d_chain.h) every launch stays plain. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows, r4d_chain_family::FLAT);
+
     if (use_2stage) {
         P.chunks = (int)chunks;
         R4D_ARGS(MhcPartialArgs, PA);
@@ -672,15 +740,24 @@ static int launch_mhc_pre(const RadArgs* a, RadStream stream, bool fused) {
         PA.hp = P.hp; PA.fnp = P.fnp; PA.xp = P.xp;
         PA.rows = (int)rows; PA.width = (int)width; PA.mix = (int)mix; PA.chunks = (int)chunks;
 
+        /* Both launches of the op, the partials and the finish over them, take the chained entry. */
         if (decode) {
             PA.decode_cols = (int)chunk_cols;
             const dim3 grid((unsigned)chunks, (unsigned)((mix + 4) / 4), (unsigned)rows);
             if (vec8) {
-                R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_decode4_kernel<true>), grid, dim3(128),
-                            (hipStream_t)stream, PA);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_partial_decode4<true>), grid, dim3(128),
+                                (hipStream_t)stream, PA);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_decode4_kernel<true>), grid, dim3(128),
+                                (hipStream_t)stream, PA);
             } else {
-                R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_decode4_kernel<false>), grid, dim3(128),
-                            (hipStream_t)stream, PA);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_partial_decode4<false>), grid, dim3(128),
+                                (hipStream_t)stream, PA);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_decode4_kernel<false>), grid, dim3(128),
+                                (hipStream_t)stream, PA);
             }
         } else {
             const bool vec4 = (((uintptr_t)PA.h & 7u) == 0u) && ((PA.hp & 3) == 0) &&
@@ -688,19 +765,35 @@ static int launch_mhc_pre(const RadArgs* a, RadStream stream, bool fused) {
                               ((PA.width & 3) == 0);
             const dim3 grid((unsigned)chunks, (unsigned)((mix + 4) / 4), (unsigned)((rows + 3) / 4));
             if (vec4) {
-                R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_rows4_coeff4_kernel<true>),
-                            grid, dim3(128), (hipStream_t)stream, PA);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_partial_rows4_coeff4<true>),
+                                grid, dim3(128), (hipStream_t)stream, PA);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_rows4_coeff4_kernel<true>),
+                                grid, dim3(128), (hipStream_t)stream, PA);
             } else {
-                R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_rows4_coeff4_kernel<false>),
-                            grid, dim3(128), (hipStream_t)stream, PA);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_partial_rows4_coeff4<false>),
+                                grid, dim3(128), (hipStream_t)stream, PA);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_mhc_partial_rows4_coeff4_kernel<false>),
+                                grid, dim3(128), (hipStream_t)stream, PA);
             }
         }
         if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
-        R4D_KLAUNCH(R4D_KNAME(ernie_mhc_finish_kernel), dim3((unsigned)rows), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_finish), dim3((unsigned)rows), dim3(256),
+                        (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_mhc_finish_kernel), dim3((unsigned)rows), dim3(256), (hipStream_t)stream, P);
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 
-    R4D_KLAUNCH(R4D_KNAME(ernie_mhc_pre_kernel), dim3((unsigned)rows), dim3(256), (hipStream_t)stream, P);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_pre), dim3((unsigned)rows), dim3(256),
+                    (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_mhc_pre_kernel), dim3((unsigned)rows), dim3(256), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -744,7 +837,14 @@ int r4d_rad_ernie_mhc_head(const RadArgs* a, RadStream stream) {
     P.hp = h.stride[0]; P.hs = h.stride[1]; P.fnp = fn.stride[0]; P.fns = fn.stride[1];
     P.bs = base.stride[0]; P.xp = x.stride[0]; P.xs = x.stride[1];
     P.rows = (int)rows; P.n = (int)n; P.hc = (int)hc; P.eps = eps; P.gate_eps = gate_eps;
-    R4D_KLAUNCH(R4D_KNAME(ernie_mhc_head_kernel), dim3((unsigned)rows), dim3(256), (hipStream_t)stream, P);
+    /* The chained form at decode heights (r4d_chain.h): the row ernie_mhc_head_bf16 is in kChained
+     * (r4d_rows.cpp), so where chaining is on the engine resolves this launch with `chain` 1. Above
+     * the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows, r4d_chain_family::FLAT);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_mhc_head), dim3((unsigned)rows), dim3(256), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_mhc_head_kernel), dim3((unsigned)rows), dim3(256), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

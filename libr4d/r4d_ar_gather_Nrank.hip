@@ -11,15 +11,22 @@
 // The payload is (u32 token id, f32 logit) pairs, so it is moved and never summed. `dtype` only
 // converts n_elem to bytes.
 //
-// Placement: row16 is one row of this rank's contribution in 16-byte words. r4d_g_dst_ws
+// Placement: row16 is one row of this rank's contribution in 16-byte words. r4d_ag_dst_ws
 // concatenates when there is one row, and otherwise interleaves rows (input [rows][row16], output
 // [rows][WS][row16]) so the merge reads each position's candidates at a single row stride (see
-// r4d_ar_gather_2rank.hip).
+// r4d_ar_gather_2rank.hip). Both index the WHOLE message, so a chunked launch (a slot-capped
+// instance, R4D_AG_SLOT_MAX_BYTES) adds its word base and lands its bytes exactly where the
+// single-shot gather would.
+//
+// The optional `counts` (i32 [world], 0 = absent) bounds the copy only: the sender pushes its first
+// counts[rank] elements and the receiver places its first counts[r] from each source r, while every
+// handshake runs exactly as without it (r4d_ar_gather_chunk.h, r4d_ag_chunk_lim).
 //
 // The IPC helpers and the handshake live in r4d_ar_wide.h; r4d_ar_entry.hip owns the instance and
 // the peer arrays.
 #include "r4d.h"
 #include "r4d_ar_wide.h"
+#include "r4d_ar_gather_chunk.h"
 #include "r4d_chain.h"
 #include <cstdint>
 #include <stdexcept>
@@ -34,14 +41,16 @@ extern "C" void r4d_ar_gather_3rank(long peer_scratch0, long peer_scratch1,
                                     long slot_stride16, long inp, long out, long n_elem,
                                     long dtype, long rank, long row_elems, long stream,
                                     long nblocks, long nthreads, long drain, long acq, long pub,
-                                    long dpitch, long spitch);
+                                    long dpitch, long spitch, long chunk_words, long kbase,
+                                    long counts, long cunit);
 extern "C" void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_flags0, long peer_flags1, long peer_flags2,
                                     long my_scratch, long my_flags, long seq_ctrs,
                                     long slot_stride16, long inp, long out, long n_elem,
                                     long dtype, long rank, long row_elems, long stream,
                                     long nblocks, long nthreads, long drain, long acq, long pub,
-                                    long gate, long gate_ctr, long dpitch, long spitch, long chain);
+                                    long gate, long gate_ctr, long dpitch, long spitch, long chain,
+                                    long chunk_words, long kbase, long counts, long cunit);
 extern "C" void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                     long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -50,37 +59,26 @@ extern "C" void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long
                                     long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                     long out, long n_elem, long dtype, long rank, long row_elems,
                                     long stream, long nblocks, long nthreads, long drain, long acq,
-                                    long pub, long dpitch, long spitch);
+                                    long pub, long dpitch, long spitch, long chunk_words, long kbase,
+                                    long counts, long cunit);
 
-// Where a rank's words land: the 2-rank r4d_g_dst generalised to WS. Named differently because two
-// __device__ definitions of one name in the two units would violate the ODR.
-// `dp16` is the output's row pitch in words, WS * row16 when the gathered rows are tight.
-__device__ __forceinline__ int r4d_g_dst_ws(int k, int row16, int n16, int who, int dp16) {
-  if (row16 <= 0 || row16 >= n16) return who * n16 + k;
-  const int m = k / row16, c = k - m * row16;
-  return m * dp16 + who * row16 + c;
-}
-
-// Where word k of this rank's contribution is read: `sp16` is the input's row pitch in words,
-// row16 when its rows are tight, more when they are a window of a wider row.
-__device__ __forceinline__ int r4d_g_src_ws(int k, int row16, int n16, int sp16) {
-  if (row16 <= 0 || row16 >= n16 || sp16 == row16) return k;
-  const int m = k / row16, c = k - m * row16;
-  return m * sp16 + c;
-}
-
-// Block b owns words [start,end) of the 16B-word space and drives its own handshake; no cross-block
-// sync, as in the all-reduce.
+// Block b owns words [start,end) of THIS CHUNK's 16B-word space and drives its own handshake; no
+// cross-block sync, as in the all-reduce.
 // The body; the plain kernel and its chained form (r4d_chain.h) wrap it below. The chained form
 // waits before the sequence take, so a block of the next launch on the instance never starts
 // ahead of this one's; no block returns early.
+//
+// `n16` is the WHOLE message's 16-byte words (the placement's row test), `chunk16` the words this
+// launch moves and `kbase16` the first of them: a slot-capped instance (r4d_ar_gather_chunk.h)
+// issues ceil(n16 / slot) of these, each a complete gather over its own words.
 template <int WS>
 __device__ __forceinline__ void r4d_ar_gather_wide_body(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
-    int pub, long long* gate, unsigned int* gate_ctr) {
+    int pub, long long* gate, unsigned int* gate_ctr, int chunk16, int kbase16,
+    const int32_t* counts, int esize) {
   constexpr int NPEERS = WS - 1;
   // Placement holds WS source words live per output word, so the 2x unroll spills at ws=8 (same
   // limit as the one-shot all-reduce).
@@ -93,9 +91,16 @@ __device__ __forceinline__ void r4d_ar_gather_wide_body(
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
 
-  const int w = (n16 + nb - 1) / nb;
+  const int w = (chunk16 + nb - 1) / nb;
   const int start = b * w;
-  int end = start + w; if (end > n16) end = n16;
+  int end = start + w; if (end > chunk16) end = chunk16;
+  // Each rank's counted prefix in this chunk's words (the whole chunk when counts is absent): copy
+  // bounds only, read from THIS card's counts buffer, never a peer's. The grid and every handshake
+  // below are exactly the ones the uncounted gather runs.
+  int lim[WS];
+#pragma unroll
+  for (int r = 0; r < WS; ++r)
+    lim[r] = counts ? r4d_ag_chunk_lim(counts[r], esize, n16, row16, kbase16, chunk16) : chunk16;
 
   // Every peer lays its scratch out identically, with one slot per source rank. Our words go into
   // the slot numbered by our rank in every peer's scratch.
@@ -107,19 +112,20 @@ __device__ __forceinline__ void r4d_ar_gather_wide_body(
   // Push, 4x unrolled; loaded words are reused across peers so the input is read once. This rank's
   // own slice is placed after the handshake with all the others, from one src[] table.
   {
+    const int e_self = end < lim[rank] ? end : lim[rank];
     int k = start + tid;
-    for (; k + 3 * nt < end; k += 4 * nt) {
-      const int4 v0 = in4[r4d_g_src_ws(k, row16, n16, sp16)];
-      const int4 v1 = in4[r4d_g_src_ws(k + nt, row16, n16, sp16)];
-      const int4 v2 = in4[r4d_g_src_ws(k + 2 * nt, row16, n16, sp16)];
-      const int4 v3 = in4[r4d_g_src_ws(k + 3 * nt, row16, n16, sp16)];
+    for (; k + 3 * nt < e_self; k += 4 * nt) {
+      const int4 v0 = in4[r4d_ag_src_ws(kbase16 + k, row16, n16, sp16)];
+      const int4 v1 = in4[r4d_ag_src_ws(kbase16 + k + nt, row16, n16, sp16)];
+      const int4 v2 = in4[r4d_ag_src_ws(kbase16 + k + 2 * nt, row16, n16, sp16)];
+      const int4 v3 = in4[r4d_ag_src_ws(kbase16 + k + 3 * nt, row16, n16, sp16)];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) {
         ps[p][k] = v0; ps[p][k + nt] = v1; ps[p][k + 2 * nt] = v2; ps[p][k + 3 * nt] = v3;
       }
     }
-    for (; k < end; k += nt) {
-      const int4 v = in4[r4d_g_src_ws(k, row16, n16, sp16)];
+    for (; k < e_self; k += nt) {
+      const int4 v = in4[r4d_ag_src_ws(kbase16 + k, row16, n16, sp16)];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
@@ -141,22 +147,32 @@ __device__ __forceinline__ void r4d_ar_gather_wide_body(
     src[r] = (r == rank) ? in4
                          : (my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16);
   {
+    // Nothing past the largest counted prefix is placed, so the walk stops there: with small counts
+    // most of the chunk's words are skipped instead of tested per rank.
+    int e_place = 0;
+#pragma unroll
+    for (int r = 0; r < WS; ++r) if (lim[r] > e_place) e_place = lim[r];
+    if (e_place > end) e_place = end;
     int k = start + tid;
     if (RU == 2) {
-      for (; k + nt < end; k += 2 * nt) {
-        const int k0 = r4d_g_src_ws(k, row16, n16, sp16), k1 = r4d_g_src_ws(k + nt, row16, n16, sp16);
+      for (; k + nt < e_place; k += 2 * nt) {
+        const int k0 = r4d_ag_src_ws(kbase16 + k, row16, n16, sp16),
+                  k1 = r4d_ag_src_ws(kbase16 + k + nt, row16, n16, sp16);
 #pragma unroll
         for (int r = 0; r < WS; ++r) {
-          out4[r4d_g_dst_ws(k,      row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
-          out4[r4d_g_dst_ws(k + nt, row16, n16, r, dp16)] = src[r][r == rank ? k1 : k + nt];
+          if (k < lim[r])
+            out4[r4d_ag_dst_ws(kbase16 + k,      row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
+          if (k + nt < lim[r])
+            out4[r4d_ag_dst_ws(kbase16 + k + nt, row16, n16, r, dp16)] = src[r][r == rank ? k1 : k + nt];
         }
       }
     }
-    for (; k < end; k += nt) {
-      const int k0 = r4d_g_src_ws(k, row16, n16, sp16);
+    for (; k < e_place; k += nt) {
+      const int k0 = r4d_ag_src_ws(kbase16 + k, row16, n16, sp16);
 #pragma unroll
       for (int r = 0; r < WS; ++r)
-        out4[r4d_g_dst_ws(k, row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
+        if (k < lim[r])
+          out4[r4d_ag_dst_ws(kbase16 + k, row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
     }
   }
 }
@@ -166,9 +182,11 @@ __global__ void r4d_ar_gather_wide_kernel(
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
-    int pub, long long* gate, unsigned int* gate_ctr) {
+    int pub, long long* gate, unsigned int* gate_ctr, int chunk16, int kbase16,
+    const int32_t* counts, int esize) {
     r4d_ar_gather_wide_body<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
-                                rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr);
+                                rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr, chunk16,
+                                kbase16, counts, esize);
 }
 template <int WS>
 __global__ void r4dchain_ar_gather_wide(
@@ -176,23 +194,30 @@ __global__ void r4dchain_ar_gather_wide(
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
-    int pub, long long* gate, unsigned int* gate_ctr) {
+    int pub, long long* gate, unsigned int* gate_ctr, int chunk16, int kbase16,
+    const int32_t* counts, int esize) {
     r4d_chain_wait();
     r4d_ar_gather_wide_body<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
-                                rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr);
+                                rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr, chunk16,
+                                kbase16, counts, esize);
     r4d_chain_done();
 }
 
 // --- host side ---
 // `row_elems` is the row width in elements, 0 for plain concatenation. The entry point checks it
 // already; it is rechecked here because this is the half that throws.
+//
+// `chunk_words` (0 = the whole message) and `kbase` are the slot cap's: the entry issues one call
+// per chunk, each moving `chunk_words` words from `kbase` on, and the checks below are the
+// single-shot ones over the chunk rather than the message.
 template <int WS>
 static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_flags, long my_scratch,
                                   long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                   long out, long n_elem, long dtype, long rank, long row_elems,
                                   long stream_i, long nblocks, long nthreads, long drain, long acq,
                                   long pub, long gate, long gate_ctr, long dpitch, long spitch,
-                                  bool chain = false) {
+                                  bool chain = false, long chunk_words = 0, long kbase = 0,
+                                  long counts = 0, long cunit = 1) {
   constexpr int NPEERS = WS - 1;
   static_assert(NPEERS <= R4D_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
 
@@ -201,15 +226,23 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
                              " out of range for the " + std::to_string(WS) +
                              " ranks this entry point is compiled for");
 
-  const int esize = (dtype == 2) ? 4 : 2;
+  const int esize = (dtype == 2) ? 4 : (dtype == 3) ? 1 : 2;   /* r4d_ar_esize: 3 = u8, a byte copy */
   const long nbytes = (long)n_elem * esize;
   if (nbytes % 16 != 0) throw std::runtime_error("all_gather: n_elem*esize not 16B-aligned");
   const long n16l = nbytes / 16;
-  if (n16l > (long)slot_stride16)
-    throw std::runtime_error("all_gather: message (" + std::to_string(n16l) +
+  /* This launch's words: the chunk, or the whole message. The message may be many slots long -- the
+   * slot is capped (r4d_ar_gather_chunk.h) and the entry loops -- so only the chunk is held to the
+   * stride. */
+  const long chunk16l = chunk_words > 0 ? chunk_words : n16l;
+  if (chunk_words < 0 || kbase < 0 || chunk16l <= 0 || kbase + chunk16l > n16l)
+    throw std::runtime_error("all_gather: chunk [" + std::to_string(kbase) + ", " +
+                             std::to_string(kbase + chunk16l) + ") is not inside the message (" +
+                             std::to_string(n16l) + " 16B words)");
+  if (chunk16l > (long)slot_stride16)
+    throw std::runtime_error("all_gather: chunk (" + std::to_string(chunk16l) +
                              " 16B words) exceeds the per-source slot stride (" +
                              std::to_string(slot_stride16) + ")");
-  const int n16 = (int)n16l;
+  const int n16 = (int)n16l, chunk16 = (int)chunk16l;
 
   long rowb = (long)row_elems * esize;
   if (row_elems > 0 && (rowb % 16 != 0 || nbytes % rowb != 0))
@@ -232,7 +265,7 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
 
   int nb = (int)nblocks;
   if (nb < 1) nb = R4D_AR_NB_DESIGN;
-  if (nb > n16) nb = n16;
+  if (nb > chunk16) nb = chunk16;   /* a chunk is a launch: the grid is held to its own words */
   if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
   int nt = (int)nthreads;
   if (nt < 64) nt = 64;
@@ -266,7 +299,8 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
   (chain ? r4dchain_ar_gather_wide<WS> : r4d_ar_gather_wide_kernel<WS>)<<<nb, nt, 0, st>>>(
       (const int4*)inp, peers, (const int4*)my_scratch, (int4*)out, (unsigned int*)my_flags,
       (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain,
-      (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+      (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr, chunk16, (int)kbase,
+      (const int32_t*)counts, esize * (int)(cunit > 0 ? cunit : 1));
 }
 
 /* Three ranks, e.g. Qwen3.8-Flash-Next padded to 36 heads / 3 KV heads (docs/TP3.md). */
@@ -275,13 +309,13 @@ void r4d_ar_gather_3rank(long peer_scratch0, long peer_scratch1,
                          long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                          long n_elem, long dtype, long rank, long row_elems, long stream,
                          long nblocks, long nthreads, long drain, long acq, long pub, long dpitch,
-                         long spitch) {
+                         long spitch, long chunk_words, long kbase, long counts, long cunit) {
   const long ps[2] = {peer_scratch0, peer_scratch1};
   const long pf[2] = {peer_flags0, peer_flags1};
   /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
   ar_gather_wide_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                            dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
-                           0L, 0L, dpitch, spitch);
+                           0L, 0L, dpitch, spitch, false, chunk_words, kbase, counts, cunit);
 }
 
 void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -289,12 +323,13 @@ void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scrat
                          long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                          long n_elem, long dtype, long rank, long row_elems, long stream,
                          long nblocks, long nthreads, long drain, long acq, long pub, long gate,
-                         long gate_ctr, long dpitch, long spitch, long chain) {
+                         long gate_ctr, long dpitch, long spitch, long chain, long chunk_words,
+                         long kbase, long counts, long cunit) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_gather_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                            dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
-                           gate, gate_ctr, dpitch, spitch, chain != 0);
+                           gate, gate_ctr, dpitch, spitch, chain != 0, chunk_words, kbase, counts, cunit);
 }
 
 void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -304,7 +339,8 @@ void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scrat
                          long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                          long inp, long out, long n_elem, long dtype, long rank, long row_elems,
                          long stream, long nblocks, long nthreads, long drain, long acq,
-                         long pub, long dpitch, long spitch) {
+                         long pub, long dpitch, long spitch, long chunk_words, long kbase,
+                         long counts, long cunit) {
   const long ps[7] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3,
                       peer_scratch4, peer_scratch5, peer_scratch6};
   const long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
@@ -312,5 +348,5 @@ void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scrat
   /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
   ar_gather_wide_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                            dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
-                           0L, 0L, dpitch, spitch);
+                           0L, 0L, dpitch, spitch, false, chunk_words, kbase, counts, cunit);
 }

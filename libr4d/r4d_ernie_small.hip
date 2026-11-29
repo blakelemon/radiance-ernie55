@@ -18,6 +18,7 @@
 #include "r4d_args.h"
 #include "r4d_plugin.h"
 #include "r4d_launch.h"
+#include "r4d_chain.h"
 #include "rad_plugin.h"
 #include <cstring>
 #ifndef R4D_ARGS   /* as r4d_ernie_common.h: every byte of a kernel-argument struct, padding included, is defined (memset) */
@@ -51,7 +52,10 @@ __device__ __forceinline__ uint16_t situ_elem(uint16_t gh, uint16_t uh, float be
     return f2bf(gate * up);
 }
 
-__global__ __launch_bounds__(256) void situ_mul_kernel(SituArgs A) {
+/* The body of either form, a __device__ function because both forms return early (a column past
+ * n); every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry
+ * brackets the call rather than the body bracketing itself. */
+__device__ __forceinline__ void situ_mul_body(SituArgs A) {
     const long long r = blockIdx.y;
     const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
     if (i >= A.n) return;
@@ -60,7 +64,7 @@ __global__ __launch_bounds__(256) void situ_mul_kernel(SituArgs A) {
 
 /* Vectorized uint4 fast path: 8 BF16 elements (16B) per thread when n, gp, yp are multiples of 8
  * and gu, y are 16B aligned. Exact same per-element f32 arithmetic and bf16 rounding. */
-__global__ __launch_bounds__(256) void situ_mul_vec8_kernel(SituArgs A) {
+__device__ __forceinline__ void situ_mul_vec8_body(SituArgs A) {
     const long long r = blockIdx.y;
     const int i8 = (int)blockIdx.x * 256 + (int)threadIdx.x;
     const int n8 = A.n >> 3;
@@ -80,6 +84,26 @@ __global__ __launch_bounds__(256) void situ_mul_vec8_kernel(SituArgs A) {
     *(uint4*)(A.y + r * A.yp + i) = yv;
 }
 
+/* The plain entries, and the chained ones (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a thread that returns early still
+ * reaches the add exactly once. */
+__global__ __launch_bounds__(256) void situ_mul_kernel(SituArgs A) {
+    situ_mul_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_situ_mul(SituArgs A) {
+    r4d_chain_wait();
+    situ_mul_body(A);
+    r4d_chain_done();
+}
+__global__ __launch_bounds__(256) void situ_mul_vec8_kernel(SituArgs A) {
+    situ_mul_vec8_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_situ_mul_vec8(SituArgs A) {
+    r4d_chain_wait();
+    situ_mul_vec8_body(A);
+    r4d_chain_done();
+}
+
 /* ernie_router_topk: ERNIE's routing between its two router projections and the latent expert dispatch (the pinned Baidu `ernie5_5_routing`, libref ref_ernie_router_topk).
  * score[e] = sigmoid(logits[e]) + sigmoid(logits[experts + e]); the correction bias SELECTS (descending score + bias, ties to the lower expert id); the UNCORRECTED score WEIGHTS;
  * with renormalize the kept scores are first divided by their own sum (clamped to at least 1e-20), and the per-expert scale is ALWAYS applied after the division, indexed by the
@@ -94,8 +118,13 @@ struct RouterArgs {
     int M, ne, k, renorm;
 };
 
+/* The body of either form, a __device__ function because both forms return early: a row past M, and
+ * a non-finite input, where the wave returns as a whole (the sentinel outputs are left alone). Every
+ * block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry brackets the
+ * call rather than the body bracketing itself; the plain entry inlines the body and is the code this
+ * file has always emitted. */
 template <int OWN>
-__global__ __launch_bounds__(128) void ernie_router_topk_kernel(RouterArgs A) {
+__device__ __forceinline__ void router_topk_body(RouterArgs A) {
     const int lane = (int)(threadIdx.x & 31);
     const long long r = (long long)blockIdx.x * (long long)(blockDim.x >> 5) + (long long)(threadIdx.x >> 5);
     if (r >= A.M) return;
@@ -172,6 +201,20 @@ __global__ __launch_bounds__(128) void ernie_router_topk_kernel(RouterArgs A) {
     }
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a wave that returns early still
+ * adds exactly once. */
+template <int OWN>
+__global__ __launch_bounds__(128) void ernie_router_topk_kernel(RouterArgs A) {
+    router_topk_body<OWN>(A);
+}
+template <int OWN>
+__global__ __launch_bounds__(128) void r4dchain_ernie_router_topk(RouterArgs A) {
+    r4d_chain_wait();
+    router_topk_body<OWN>(A);
+    r4d_chain_done();
+}
+
 }  /* namespace r4d_ernie_small */
 
 extern "C" {
@@ -195,11 +238,21 @@ int r4d_rad_ernie_situ_mul(const RadArgs* a, RadStream stream) {
     P.n = (int)n; P.beta = beta; P.lbeta = lbeta;
     const bool vec8 = ((n & 7) == 0) && ((gu.stride[0] & 7) == 0) && ((y.stride[0] & 7) == 0) &&
                       (((uintptr_t)gu.data & 15u) == 0) && (((uintptr_t)y.data & 15u) == 0);
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_situ_mul_bf16 is in kChained
+     * (r4d_rows.cpp), so where chaining is on the engine resolves this launch with `chain` 1. Above
+     * the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(y.shape[0], r4d_chain_family::FLAT);
     if (vec8) {
         const long long n8 = n >> 3;
-        R4D_KLAUNCH(R4D_KNAME(situ_mul_vec8_kernel), dim3((unsigned)((n8 + 255) / 256), (unsigned)y.shape[0]), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_situ_mul_vec8), dim3((unsigned)((n8 + 255) / 256), (unsigned)y.shape[0]), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(situ_mul_vec8_kernel), dim3((unsigned)((n8 + 255) / 256), (unsigned)y.shape[0]), dim3(256), (hipStream_t)stream, P);
     } else {
-        R4D_KLAUNCH(R4D_KNAME(situ_mul_kernel), dim3((unsigned)((n + 255) / 256), (unsigned)y.shape[0]), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_situ_mul), dim3((unsigned)((n + 255) / 256), (unsigned)y.shape[0]), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(situ_mul_kernel), dim3((unsigned)((n + 255) / 256), (unsigned)y.shape[0]), dim3(256), (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -232,10 +285,20 @@ int r4d_rad_ernie_router_topk(const RadArgs* a, RadStream stream) {
     P.M = (int)M; P.ne = (int)ne; P.k = (int)k; P.renorm = (int)renorm;
     const dim3 grid = M == 1 ? dim3(1) : dim3((unsigned)((M + 3) / 4));
     const dim3 block = M == 1 ? dim3(32) : dim3(128);
+    /* The chained form at decode heights (r4d_chain.h): the row ernie_router_topk_f32 is in kChained
+     * (r4d_rows.cpp), so where chaining is on the engine resolves this launch with `chain` 1. Above
+     * the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::FLAT);
     if (ne <= 256) {
-        R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_kernel<8>), grid, block, (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_router_topk<8>), grid, block, (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_kernel<8>), grid, block, (hipStream_t)stream, P);
     } else {
-        R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_kernel<16>), grid, block, (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_router_topk<16>), grid, block, (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_kernel<16>), grid, block, (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -303,7 +366,10 @@ struct SituQuantArgs {
 };
 static_assert(sizeof(SituQuantArgs) <= 512, "SituQuantArgs exceeds AQL kernarg limit");
 
-__global__ __launch_bounds__(256) void situ_mul_quant_fp8_kernel(SituQuantArgs A) {
+/* The body of either form, a __device__ function because it returns early (a column past n); every
+ * block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry brackets the
+ * call rather than the body bracketing itself. */
+__device__ __forceinline__ void situ_mul_quant_fp8_body(SituQuantArgs A) {
     const long long r = blockIdx.x;
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
     const int nwaves = (int)(blockDim.x >> 5);
@@ -333,6 +399,18 @@ __global__ __launch_bounds__(256) void situ_mul_quant_fp8_kernel(SituQuantArgs A
     }
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a wave that returns early still
+ * reaches the add exactly once. */
+__global__ __launch_bounds__(256) void situ_mul_quant_fp8_kernel(SituQuantArgs A) {
+    situ_mul_quant_fp8_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_situ_mul_quant_fp8(SituQuantArgs A) {
+    r4d_chain_wait();
+    situ_mul_quant_fp8_body(A);
+    r4d_chain_done();
+}
+
 /* ---- 2. ernie_router_topk_scatter (M == 1 single-wave fused routing + scatter) ---- */
 struct RouterScatterArgs {
     const float *lg, *bias, *scale;
@@ -343,8 +421,11 @@ struct RouterScatterArgs {
 };
 static_assert(sizeof(RouterScatterArgs) <= 512, "RouterScatterArgs exceeds AQL kernarg limit");
 
+/* The body of either form, a __device__ function because the form returns early on a non-finite
+ * input (the sentinel outputs are left alone) and every block has to reach r4d_chain_done exactly
+ * once (r4d_chain.h): the chained entry brackets the call, the plain one inlines the body. */
 template <int SLOTS>
-__global__ __launch_bounds__(32) void ernie_router_topk_scatter_m1_kernel(RouterScatterArgs A) {
+__device__ __forceinline__ void router_topk_scatter_m1_body(RouterScatterArgs A) {
     __shared__ int s_eid[32], s_slot[32];
     __shared__ float s_kept[32];
     const int lane = (int)threadIdx.x;
@@ -435,6 +516,19 @@ __global__ __launch_bounds__(32) void ernie_router_topk_scatter_m1_kernel(Router
     }
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks where chaining
+ * is on: this row is the one a decode step's router resolves to (M == 1). */
+template <int SLOTS>
+__global__ __launch_bounds__(32) void ernie_router_topk_scatter_m1_kernel(RouterScatterArgs A) {
+    router_topk_scatter_m1_body<SLOTS>(A);
+}
+template <int SLOTS>
+__global__ __launch_bounds__(32) void r4dchain_ernie_router_topk_scatter_m1(RouterScatterArgs A) {
+    r4d_chain_wait();
+    router_topk_scatter_m1_body<SLOTS>(A);
+    r4d_chain_done();
+}
+
 /* ---- 3. ernie_add_mhc_post: fused BF16 add + mhc_post (exact BF16 intermediate rounding) ---- */
 struct AddMhcPostArgs {
     const uint16_t *a, *b, *h;
@@ -445,7 +539,10 @@ struct AddMhcPostArgs {
 };
 static_assert(sizeof(AddMhcPostArgs) <= 512, "AddMhcPostArgs exceeds AQL kernarg limit");
 
-__global__ __launch_bounds__(256) void ernie_add_mhc_post_vec4_kernel(AddMhcPostArgs A) {
+/* The body of either form, a __device__ function because both forms return early (a column past n);
+ * every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry brackets
+ * the call rather than the body bracketing itself. */
+__device__ __forceinline__ void add_mhc_post_vec4_body(AddMhcPostArgs A) {
     const long long r = blockIdx.y;
     const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (i >= A.n) return;
@@ -486,7 +583,7 @@ __global__ __launch_bounds__(256) void ernie_add_mhc_post_vec4_kernel(AddMhcPost
     }
 }
 
-__global__ __launch_bounds__(256) void ernie_add_mhc_post_kernel(AddMhcPostArgs A) {
+__device__ __forceinline__ void add_mhc_post_body(AddMhcPostArgs A) {
     const long long r = blockIdx.y;
     const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (idx >= A.n * A.hc) return;
@@ -497,6 +594,26 @@ __global__ __launch_bounds__(256) void ernie_add_mhc_post_kernel(AddMhcPostArgs 
         v += A.comb[r * A.cp + j * A.hc + k] * bf2f(A.h[r * A.hp + (long long)j * A.n + i]);
     v += A.post[r * A.pp + k] * xv;
     A.out[r * A.op + (long long)k * A.n + i] = f2bf(v);
+}
+
+/* The plain entries, and the chained ones (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a block that returns early still
+ * adds exactly once. */
+__global__ __launch_bounds__(256) void ernie_add_mhc_post_vec4_kernel(AddMhcPostArgs A) {
+    add_mhc_post_vec4_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_add_mhc_post_vec4(AddMhcPostArgs A) {
+    r4d_chain_wait();
+    add_mhc_post_vec4_body(A);
+    r4d_chain_done();
+}
+__global__ __launch_bounds__(256) void ernie_add_mhc_post_kernel(AddMhcPostArgs A) {
+    add_mhc_post_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_add_mhc_post(AddMhcPostArgs A) {
+    r4d_chain_wait();
+    add_mhc_post_body(A);
+    r4d_chain_done();
 }
 
 }  /* namespace r4d_ernie_small */
@@ -526,7 +643,15 @@ int r4d_rad_situ_mul_quant_fp8(const RadArgs* a, RadStream stream) {
     P.s = (float*)sc.data;           P.sp = sc.stride[0];
     P.n = (int)n; P.nkb = (int)nkb; P.beta = beta; P.lbeta = lbeta;
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
-    R4D_KLAUNCH(R4D_KNAME(situ_mul_quant_fp8_kernel), dim3((unsigned)gu.shape[0]), dim3(thr), (hipStream_t)stream, P);
+    /* The chained form at decode heights (r4d_chain.h): the row situ_mul_quant_fp8_bf16 is in
+     * kChained behind its group (r4d_chain_groups.h), so where chaining is on the engine
+     * resolves this launch with `chain`
+     * 1. Above the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(gu.shape[0], r4d_chain_family::FLAT);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_situ_mul_quant_fp8), dim3((unsigned)gu.shape[0]), dim3(thr), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(situ_mul_quant_fp8_kernel), dim3((unsigned)gu.shape[0]), dim3(thr), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -571,10 +696,19 @@ int r4d_rad_ernie_router_topk_scatter(const RadArgs* a, RadStream stream) {
     P.sorted = (int32_t*)sorted.data; P.offsets = (int32_t*)offsets.data; P.counts = (int32_t*)counts.data;
     P.lp = lg.stride[0]; P.ip = ids.stride[0]; P.wp = w.stride[0];
     P.ne = (int)ne; P.k = (int)k; P.renorm = (int)renorm;
+    /* The chained form (r4d_chain.h): one block, one wave, so the wait costs a single block's polls
+     * and the row is the router a decode step issues. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, r4d_chain_family::FLAT);
     if (ne <= 256) {
-        R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_scatter_m1_kernel<8>), dim3(1), dim3(32), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_router_topk_scatter_m1<8>), dim3(1), dim3(32), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_scatter_m1_kernel<8>), dim3(1), dim3(32), (hipStream_t)stream, P);
     } else {
-        R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_scatter_m1_kernel<16>), dim3(1), dim3(32), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_router_topk_scatter_m1<16>), dim3(1), dim3(32), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_router_topk_scatter_m1_kernel<16>), dim3(1), dim3(32), (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -609,12 +743,24 @@ int r4d_rad_ernie_add_mhc_post(const RadArgs* a, RadStream stream) {
     auto aligned = [](const RadTensor& t) {
         return (((uintptr_t)t.data & 15u) == 0u) && ((t.stride[0] & 7) == 0);
     };
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_add_mhc_post_bf16 is in
+     * kChained (r4d_rows.cpp), so where chaining is on the engine resolves this launch with `chain`
+     * 1. Above the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows, r4d_chain_family::ROWBLOCKS);
     if (hc == 4 && (n & 7) == 0 && aligned(ta) && aligned(tb) && aligned(h) && aligned(o)) {
-        R4D_KLAUNCH(R4D_KNAME(ernie_add_mhc_post_vec4_kernel),
-                    dim3((unsigned)((n / 8 + 255) / 256), (unsigned)rows), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_add_mhc_post_vec4),
+                        dim3((unsigned)((n / 8 + 255) / 256), (unsigned)rows), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_add_mhc_post_vec4_kernel),
+                        dim3((unsigned)((n / 8 + 255) / 256), (unsigned)rows), dim3(256), (hipStream_t)stream, P);
     } else {
-        R4D_KLAUNCH(R4D_KNAME(ernie_add_mhc_post_kernel),
-                    dim3((unsigned)((n * hc + 255) / 256), (unsigned)rows), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_add_mhc_post),
+                        dim3((unsigned)((n * hc + 255) / 256), (unsigned)rows), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_add_mhc_post_kernel),
+                        dim3((unsigned)((n * hc + 255) / 256), (unsigned)rows), dim3(256), (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

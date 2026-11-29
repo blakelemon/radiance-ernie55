@@ -113,6 +113,12 @@ environment:
   RADIANCE_ERNIE55_DSPARK_KV_WINDOW: "1"
   RADIANCE_ERNIE55_IDX_ROW_SPLIT: "1"
   R4D_AR8_FORM: "ring"
+  R4D_MLA_COOP_MAX: "32"
+  R4D_HCA_DECODE_MAX: "32"
+  RADIANCE_ERNIE55_CHAIN: "1"
+  R4D_CHAIN_GROUPS: "small,attn,idx,dspark"
+  R4D_AR_SLOT_SIZING: "shard"
+  RADIANCE_ERNIE55_LATENT_PARTITION: "1"
 ```
 
 `server: kernels` names the kernel libraries to load. The v2.3.0 image also ships libraries for other
@@ -130,10 +136,26 @@ The environment switches, each read in the source named:
 | `RADIANCE_ERNIE55_KV_REPLICATED` | `1` | off | marks the KV groups as identical on every rank so the host tier keeps one copy; untried on cards |
 | `RADIANCE_ERNIE55_KV_LATENT_FMT` | `ds_mla`, `bf16id`, `i8gN`, `i10gN`, `i12gN` (N one of 128, 64, 32, 16) | `ds_mla` | the latent cache's row form under `--kv-cache-dtype fp8`: E4M3 codes, a lossless bf16 diagnostic row, or integer codes with one exact f32 scale per N latent values |
 | `RADIANCE_ERNIE55_AR_OVERLAP` | `1` | off | overlaps the collectives of a quantised prefill step at tensor parallel 2 or more with the compute between them |
+| `ERNIE_ROW_IDENTITY` | `0`, `1` | the drafter in the file or a requested speculative depth | the row bands (arch/ernie55/ernie55_pins.h): on, every row count takes the form prefill takes (ERNIE_A16_MAX 0, R4D_MHC_DECODE_ROWS 0, mvm_max 0), so a row's value does not depend on how many rows share its step. The combined indexer split + overlap cuts a step only in these bands (T/2-row pieces, and a straddling rank's 1-row indexer run); in the previous bands it declines and the serial split runs |
 | `RADIANCE_ERNIE55_AR_OVERLAP_MIN` | an integer `>= 2` | `1280` | the fewest rows a prefill step must have before the overlap splits it |
 | `R4D_AR8_FORM` | `lockstep`, `ring`, `split` | `lockstep` | the two-shot all-reduce's form when the launch names none (`libr4d/r4d_ar_entry.hip`) |
+| `RADIANCE_ERNIE55_LATENT_PARTITION` | `1` | off | decode context parallelism for the MLA latent cache: each card keeps 1/world of the latent rows (row `s` on rank `s % world`); per decode step and MLA layer, `ernie_latent_need` builds the de-duplicated owner-major list of the selected rows, `ernie_latent_pack` copies the owned ones, a u8 `all_gather` moves only each owner's counted rows into a staging buffer, and the sparse attention reads it through a remapped slot list. Bit-identical to the replicated cache. The memory line at start-up reports the partition buffers |
+| `RADIANCE_ERNIE55_LATENT_PARTITION_TRACE` | `1` | off | one stderr line per step with the piece plan (rows, sequences, pieces, cap); diagnostic, costs decode time |
+| `RADIANCE_ERNIE55_LP_COUNTS` | `0` | on | `0` makes the partition's gather move each piece's whole bound instead of the counted rows (for A/B only; much slower at several streams) |
+| `R4D_AG_SLOT_MAX_BYTES` | bytes, `0` | 8 MiB | caps a u8 all-gather's IPC slot; wider messages run as consecutive chunks (`0` = one whole-message slot, about 1.3 GiB per card for the partition's gather) |
+| `RADIANCE_ERNIE55_CHAIN`, `R4D_CHAIN_GROUPS` | `1`; group names | off | chained kernel launches for decode (the measured configuration enables the groups `small,attn,idx,dspark`) |
+| `R4D_AR_SLOT_SIZING` | `full`, `shard` | `full` | sizes the all-reduce scratch slots for what the two-shot forms store instead of a whole message (frees memory for the KV pool) |
 
 ## Measured performance
+
+With the latent partition (the configuration above; means over several launches, drafter on, agent
+sessions at about 50K tokens of context): KV pool 4,693,312 tokens (1,664,064 without the
+partition); prefill 2,269 tokens/s on a fresh 50K prompt (2,303 without) and 1,872 on a fresh 150K
+prompt (1,902); decode 81.9 system tokens/s at one stream (90.9) and 190.8 at four streams (194.3);
+output bit-identical to the run without the partition. The README's performance table has the
+details.
+
+Earlier measurements, before the chained launches and the partition:
 
 One machine, one set of runs: eight gfx1201 cards, tensor-parallel 8, about 29.9 GiB of weights and
 buffers held per card, with the configuration above.
@@ -146,7 +168,7 @@ buffers held per card, with the configuration above.
   or about 300 on prose depending on the launch.
 - A cold 149K-token prompt takes about 78 s to first token (114 s without the row split); the next
   turn with the prefix cached starts in 2-4 s.
-- The KV pool with these settings holds 1,472,000 tokens per card.
+- The KV pool with those settings held 1,472,000 tokens.
 - `RADIANCE_ERNIE55_DSPARK_KV_WINDOW=1` stores the drafter's KV as a window group: its start-up
   reservation fell from 3.09 GiB to 9 MiB per card, and the KV pool grew by about 61% at an otherwise
   equal configuration. Output was token-identical with the switch on and off in our runs (50 of 50

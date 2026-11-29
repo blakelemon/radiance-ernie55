@@ -992,20 +992,25 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     if (!s_ld) s_ld = nkb;
     // A wave a group, capped at r4d_act_threads' width, as gated_quant_fp8 above.
     const int thr = std::min(nkb, r4d_act_threads(M, n) / (int)kWave) * (int)kWave;
-    /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. */
-    const bool ch = chain && rot && M <= 64 * 32;
+    /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. The chained
+     * form is the same body behind r4d_chain_wait_vec/done, so it serves the E4M3 and plain-int8
+     * codes as well as the rotated ones (the gate . x -> quantise of a gated attention's o_proj is
+     * E4M3 and chains at decode heights). */
+    const bool ch = chain && M <= 64 * 32;
 #define R4D_GTQ_K(K_)                                                                           \
     R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr), 0, (const uint16_t*)g,                    \
              (const uint16_t*)x, (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n,             \
              (uint32_t)nkb, (uint32_t)g_ld, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)q_ld,     \
              (uint32_t)s_ld)
-/* The rotated int8 forms (128, or IQ8R's 256), plain or chained; else the E4M3 or plain int8 one. */
+/* The rotated int8 forms (128, or IQ8R's 256), plain or chained; else the E4M3 or plain int8 one,
+ * plain or chained. */
 #define R4D_GTQ_I(a, I)                                                                         \
     emit_rc = wide ? (ch ? R4D_GTQ_K((r4dchain_gate_quant<a, true, true, 2u>))                  \
                          : R4D_GTQ_K((gate_quant_fp8_kernel<a, true, true, 2u>)))               \
             : rot  ? (ch ? R4D_GTQ_K((r4dchain_gate_quant<a, true, true>))                      \
                          : R4D_GTQ_K((gate_quant_fp8_kernel<a, true, true>)))                   \
-                   : R4D_GTQ_K((gate_quant_fp8_kernel<a, I>))
+                   : (ch ? R4D_GTQ_K((r4dchain_gate_quant<a, I, false>))                        \
+                         : R4D_GTQ_K((gate_quant_fp8_kernel<a, I>)))
 #define R4D_GTQ(a) do { if (i8) R4D_GTQ_I(a, true); else R4D_GTQ_I(a, false); } while (0)
     if (mode == 0) R4D_GTQ(0);
     else if (mode == 1) R4D_GTQ(1);

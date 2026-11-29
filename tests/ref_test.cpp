@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2566,7 +2567,7 @@ TEST(op_vocabulary) {
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
         "mtp_enter",
         "ernie_hca_union_attn_origin", "ernie_hca_gather_slots_origin",
-        "ernie_dsa_select", "ernie_row_req", "ernie_head_slice", "ernie_rope_tail", "ernie_idx_query", "ernie_idx_key", "ernie_idx_logits", "ernie_dsa_topk_tiled", "ernie_mla_project", "ernie_vha_mix", "ernie_vha_proj", "ernie_vha_apply", "ernie_mla_sparse_attn", "ernie_mla_latent_store", "ernie_hca_state_write", "ernie_hca_compress", "ernie_hca_q_prep", "ernie_hca_union_attn", "ernie_hca_wo_a", "ernie_hca_gather_slots", "mhc_pre", "ernie_mhc_pre", "ernie_mhc_pre_rms", "ernie_mhc_head", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32", "gemm_nt_f32_pair", "ernie_add_mhc_post",
+        "ernie_dsa_select", "ernie_row_req", "ernie_head_slice", "ernie_rope_tail", "ernie_idx_query", "ernie_idx_key", "ernie_idx_logits", "ernie_dsa_topk_tiled", "ernie_mla_project", "ernie_vha_mix", "ernie_vha_proj", "ernie_vha_apply", "ernie_mla_sparse_attn", "ernie_mla_latent_store", "ernie_latent_need", "ernie_latent_pack", "ernie_hca_state_write", "ernie_hca_compress", "ernie_hca_q_prep", "ernie_hca_union_attn", "ernie_hca_wo_a", "ernie_hca_gather_slots", "mhc_pre", "ernie_mhc_pre", "ernie_mhc_pre_rms", "ernie_mhc_head", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32", "gemm_nt_f32_pair", "ernie_add_mhc_post",
         "ernie_mhc_stream_mean", "ernie_hca_dspark_attn",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
@@ -2590,7 +2591,7 @@ TEST(op_vocabulary) {
         "gram_accum",
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
-        "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
+        "rmsnorm_quant_fp8", "gated_quant_fp8", "gate_quant_fp8", "gemm_nt_q_gated", "dflash_select",
         "dflash_markov_greedy", "dflash_markov_greedy_f32",
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
@@ -8624,6 +8625,35 @@ TEST(op_ernie_idx_shape_callback_validates_block_size_before_dividing) {
     }
 }
 
+/* ernie_mla_latent_store's shape callback must refuse the same token-split geometry the launch path does
+ * (ref_ernie_attn.cpp: sw < 1 || sr < 0 || sr >= sw): split_rank == split_world and a negative split_rank both
+ * come back RAD_E_UNSUPPORTED. A valid explicit split still sizes the operands, and with the split parameters absent
+ * the defaults (world 1, rank 0) leave behaviour unchanged (RAD_OK). */
+TEST(op_ernie_mla_latent_store_shape_callback_validates_split_rank) {
+    const RadKernelInfo* k = kern("ernie_mla_latent_store");
+    REQUIRE(k != nullptr && k->opd_shape != nullptr);
+    auto base = []() {
+        std::vector<RadParam> p;
+        auto add = [&](const char* key, int64_t v) { RadParam q{}; q.key = key; q.kind = RAD_P_INT; q.ival = v; p.push_back(q); };
+        add("M", 3); add("latent_dim", 8); add("rope_dim", 4); add("block_size", 4); add("quant_block", 4);
+        return p;
+    };
+    auto add = [](std::vector<RadParam>& p, const char* key, int64_t v) {
+        RadParam q{}; q.key = key; q.kind = RAD_P_INT; q.ival = v; p.push_back(q);
+    };
+    auto call = [&](std::vector<RadParam> p) {
+        RadOpdDesc d{};
+        return k->opd_shape(p.data(), (int)p.size(), 0, &d);
+    };
+    { auto p = base(); add(p, "split_world", 2); add(p, "split_rank", 2);    /* rank == world */
+      CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }
+    { auto p = base(); add(p, "split_world", 2); add(p, "split_rank", -1);   /* negative rank */
+      CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }
+    { auto p = base(); add(p, "split_world", 2); add(p, "split_rank", 1);    /* a valid explicit split */
+      CHECK_EQ(call(p), RAD_OK); }
+    CHECK_EQ(call(base()), RAD_OK);                                          /* split parameters absent: defaults 1 / 0 */
+}
+
 
 TEST(op_ernie_mla_project) {
     /* head: 2 key rows [1 0] [0 1], 1 value row [1 1], latent 2. */
@@ -8787,6 +8817,491 @@ TEST(op_ernie_mla_latent_store_refuses_before_any_store) {
     A d; d.t(src).t(slots).t(cache).i("M", 2).i("latent_dim", fx.L).i("rope_dim", fx.R).i("block_size", 4).i("quant_block", 100);
     CHECK_EQ(run("ernie_mla_latent_store", d), RAD_E_SHAPE);   /* 256 % 100 */
     /* a non-finite latent value is refused before any store: op_ernie_mla_latent_store_refuses_non_finite_latent_before_any_store */
+}
+
+TEST(op_ernie_mla_latent_store_token_split_writes_only_owned_rows) {
+    const LatFx fx(256, 8, 128);                                      /* row 280 bytes, divisible by 8 */
+    const int64_t bs = 8, pages = 5, M = 32, nslots = pages * bs;     /* 40 slots */
+    T src(RAD_BF16, {M, fx.L + fx.R});
+    for (int64_t r = 0; r < M; ++r) {
+        const auto row = lat_row(fx, (uint32_t)r + 1, 1.0f);
+        for (int64_t c = 0; c < fx.L + fx.R; ++c) st_dt(RAD_BF16, src.t.data, r * (fx.L + fx.R) + c, row[(size_t)c]);
+    }
+    std::vector<int64_t> sv((size_t)M);
+    for (int64_t i = 0; i < 30; ++i) sv[(size_t)i] = (7 * i + 3) % nslots;   /* 30 distinct slots (gcd 7,40 = 1) */
+    sv[30] = -1; sv[31] = -1;                                          /* two rows sent nowhere */
+    T slots(RAD_I32, {M}); slots.n(sv);
+    T full(RAD_U8, {pages, 1, bs, fx.rowb});                           /* the unsplit reference image */
+    for (auto& b : full.mem) b = 0xA5;
+    A fa; fa.t(src).t(slots).t(full).i("M", M).i("latent_dim", fx.L).i("rope_dim", fx.R).i("block_size", bs).i("quant_block", fx.qb);
+    CHECK_OK(run("ernie_mla_latent_store", fa));
+    for (int W = 1; W <= 8; W *= 2) {
+        std::vector<uint8_t> image((size_t)nslots * (size_t)fx.rowb, 0);
+        const int64_t rowstride = bs * (fx.rowb / W);                  /* the split cache's stride[0] */
+        for (int r = 0; r < W; ++r) {
+            T cache(RAD_U8, {pages, 1, bs, fx.rowb / W});
+            for (auto& b : cache.mem) b = 0xA5;
+            A a; a.t(src).t(slots).t(cache).i("M", M).i("latent_dim", fx.L).i("rope_dim", fx.R).i("block_size", bs).i("quant_block", fx.qb).i("split_world", W).i("split_rank", r);
+            CHECK_OK(run("ernie_mla_latent_store", a));
+            for (int64_t s = r; s < nslots; s += W) {                  /* every slot this rank owns */
+                const size_t off = (size_t)(s / bs) * (size_t)rowstride + (size_t)((s % bs) / W) * (size_t)fx.rowb;
+                std::memcpy(&image[(size_t)s * (size_t)fx.rowb], &cache.mem[off], (size_t)fx.rowb);
+            }
+        }
+        /* the rebuilt full image is byte-for-byte the unsplit cache (unwritten slots stay 0xA5 in both) */
+        CHECK_EQ(std::memcmp(image.data(), full.mem.data(), (size_t)nslots * (size_t)fx.rowb), 0);
+    }
+}
+
+TEST(op_ernie_mla_latent_store_token_split_refuses_bad_geometry) {
+    const LatFx fx(256, 8, 128);
+    const int64_t M = 1;
+    T src(RAD_BF16, {M, fx.L + fx.R});
+    for (int64_t c = 0; c < M * (fx.L + fx.R); ++c) st_dt(RAD_BF16, src.t.data, c, 0.1f);
+    T slots(RAD_I32, {M}); slots.n({0});
+    auto refuses = [&](T& cache, long long w, long long r) {
+        for (auto& b : cache.mem) b = 0x5A;
+        A a; a.t(src).t(slots).t(cache).i("M", M).i("latent_dim", fx.L).i("rope_dim", fx.R).i("block_size", 8).i("quant_block", fx.qb).i("split_world", w).i("split_rank", r);
+        CHECK_EQ(run("ernie_mla_latent_store", a), RAD_E_SHAPE);
+        for (auto b : cache.mem) CHECK_EQ(b, (uint8_t)0x5A);           /* refused before any store */
+    };
+    T c1(RAD_U8, {5, 1, 8, fx.rowb / 2}); refuses(c1, 2, 2);           /* split_rank == split_world */
+    T c2(RAD_U8, {5, 1, 8, fx.rowb / 2}); refuses(c2, 2, -1);          /* negative split_rank */
+    T c3(RAD_U8, {5, 1, 8, 93});          refuses(c3, 3, 0);           /* 8 % 3 and 280 % 3 both nonzero */
+    T c4(RAD_U8, {5, 1, 8, fx.rowb});     refuses(c4, 2, 0);           /* unsplit last dim under W 2 */
+    T c5(RAD_U8, {5, 1, 8, fx.rowb / 2}); slots.n({40}); refuses(c5, 2, 0);  /* slot == pages * block_size */
+    slots.n({0});
+    T c6(RAD_U8, {5, 1, 8, fx.rowb});     refuses(c6, 1, 1);           /* W 1, r 1: the unsplit geometry, but rank 1 owns no slot at W 1 */
+    T c7(RAD_U8, {5, 1, 8, fx.rowb / 2}); refuses(c7, 2, 2);           /* r == W at W 2 (the geometry is otherwise this world's) */
+    T c8(RAD_U8, {5, 1, 8, fx.rowb / 8}); refuses(c8, 8, 8);           /* r == W at W 8 */
+    T c9(RAD_U8, {5, 1, 8, fx.rowb / 4}); refuses(c9, 4, -1);          /* negative r at a world whose geometry is valid */
+    T c10(RAD_U8, {5, 1, 8, fx.rowb});    refuses(c10, 0, 0);          /* W 0 */
+}
+
+/* Every rank validates ALL rows, not only the ones it owns: row 0 is valid and owned by rank 0 (an even slot at W 2) and
+ * row 1 is invalid in a way only a foreign row can be -- a slot this rank does not own, or a non-finite latent in one. The op
+ * must refuse AND leave the cache byte for byte as it was: a rank that stored its own row before looking at row 1 would show. */
+TEST(op_ernie_mla_latent_store_token_split_validates_foreign_rows_before_any_store) {
+    const LatFx fx(256, 8, 128);
+    const int64_t bs = 4, pages = 3, M = 2, W = 2, rank = 0;             /* 12 slots; the even ones are this rank's */
+    T src(RAD_BF16, {M, fx.L + fx.R});                                    /* a T's data points into its own mem: no T is copied */
+    T bad(RAD_BF16, {M, fx.L + fx.R});                                    /* the same rows, row 1's latent non-finite */
+    for (int64_t i = 0; i < M * (fx.L + fx.R); ++i) {
+        st_dt(RAD_BF16, src.t.data, i, 0.25f);
+        st_dt(RAD_BF16, bad.t.data, i, 0.25f);
+    }
+    st_dt(RAD_BF16, bad.t.data, (fx.L + fx.R) + 5, NAN);
+    auto refuses = [&](T& s, T& slots, T& cache) {
+        for (auto& b : cache.mem) b = 0x5A;
+        const std::vector<uint8_t> before = cache.mem;                    /* the snapshot the refusal must preserve */
+        A a; a.t(s).t(slots).t(cache).i("M", M).i("latent_dim", fx.L).i("rope_dim", fx.R).i("block_size", bs)
+             .i("quant_block", fx.qb).i("split_world", W).i("split_rank", rank);
+        CHECK_EQ(run("ernie_mla_latent_store", a), RAD_E_SHAPE);
+        CHECK_EQ(std::memcmp(before.data(), cache.mem.data(), before.size()), 0);
+    };
+    T slots(RAD_I32, {M}); slots.n({0, 1});                               /* row 0 owned, row 1 (slot 1) the other rank's */
+    T c1(RAD_U8, {pages, 1, bs, fx.rowb / W}); refuses(bad, slots, c1);   /* (a) a non-finite latent in the foreign row */
+    T slots2(RAD_I32, {M}); slots2.n({0, pages * bs});                    /* row 1's slot is past the pool */
+    T c2(RAD_U8, {pages, 1, bs, fx.rowb / W}); refuses(src, slots2, c2);  /* (b) an out-of-pool slot in the foreign row */
+}
+
+/* ================================================================== the latent-cache token split (P3)
+ * ernie_latent_need builds the owner-major de-duplicated slot list and the staging remap; ernie_latent_pack copies a rank's owned rows
+ * into the send buffer the EXISTING all_gather concatenates. Same bytes, same list order => bit-identical attention. */
+TEST(op_ernie_latent_need_owner_major_unique_and_remapped) {
+    const int64_t width = 12, cap = 640;
+    for (int W : {1, 2, 3, 4, 8}) {
+        for (int64_t M : {1, 8, 64}) {
+            /* deterministic LCG: slots in [0, 640), ~10% -1, ~30% repeats drawn from earlier values */
+            std::vector<int64_t> sv((size_t)(M * width));
+            uint32_t s = 0x1234567u + (uint32_t)(W * 131 + M);
+            auto draw = [&]() { s = s * 1664525u + 1013904223u; return (int64_t)((s >> 8) % (uint32_t)cap); };
+            std::vector<int64_t> earlier;
+            for (int64_t i = 0; i < M * width; ++i) {
+                const uint32_t roll = (s = s * 1664525u + 1013904223u) >> 8;
+                const int64_t u = (int64_t)(roll % 100);
+                int64_t v;
+                if (u < 10) v = -1;
+                else if (u < 40 && !earlier.empty()) v = earlier[(size_t)((roll >> 8) % (uint32_t)earlier.size())];
+                else v = draw();
+                sv[(size_t)i] = v;
+                if (v >= 0) earlier.push_back(v);
+            }
+            T slots(RAD_I32, {M, width}); slots.n(sv);
+            T need(RAD_I32, {W * cap}), sl2(RAD_I32, {M, width}), lp_cnt(RAD_I32, {W});
+            A a; a.t(slots).t(need).t(sl2).t(lp_cnt).i("M", M).i("width", width).i("world", W).i("block_size", W);
+            CHECK_OK(run("ernie_latent_need", a));
+            /* independent expectation: the sorted distinct set of each owner */
+            std::vector<std::set<int64_t>> want((size_t)W);
+            for (int64_t i = 0; i < M * width; ++i)
+                if (sv[(size_t)i] >= 0) want[(size_t)(sv[(size_t)i] % W)].insert(sv[(size_t)i]);
+            for (int o = 0; o < W; ++o) {
+                const int64_t cnt = (int64_t)want[(size_t)o].size();
+                CHECK(cnt <= cap);
+                int64_t prev = -1, k = 0;
+                for (int64_t v : want[(size_t)o]) {
+                    CHECK_EQ(need.iat(o * cap + k), v);
+                    CHECK(v % W == o);
+                    CHECK(v > prev); prev = v; ++k;
+                }
+                for (; k < cap; ++k) CHECK_EQ(need.iat(o * cap + k), -1);   /* the rest of the segment is -1 */
+                CHECK_EQ(lp_cnt.iat(o), (int64_t)want[(size_t)o].size());   /* lp_cnt is owner o's distinct count */
+            }
+            /* sl2 is -1 exactly where slots is -1, and need[sl2[m][j]] == slots[m][j] otherwise */
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t j = 0; j < width; ++j) {
+                    const int64_t slot = sv[(size_t)(m * width + j)], idx = sl2.iat(m * width + j);
+                    if (slot < 0) { CHECK_EQ(idx, -1); continue; }
+                    CHECK(idx >= 0 && idx < W * cap);
+                    CHECK_EQ(need.iat(idx), slot);
+                }
+            /* a second run is identical */
+            T need2(RAD_I32, {W * cap}), sl22(RAD_I32, {M, width}), lp_cnt2(RAD_I32, {W});
+            A b; b.t(slots).t(need2).t(sl22).t(lp_cnt2).i("M", M).i("width", width).i("world", W).i("block_size", W);
+            CHECK_OK(run("ernie_latent_need", b));
+            CHECK(std::memcmp(need.mem.data(), need2.mem.data(), need.mem.size()) == 0);
+            CHECK(std::memcmp(sl2.mem.data(), sl22.mem.data(), sl2.mem.size()) == 0);
+            CHECK(std::memcmp(lp_cnt.mem.data(), lp_cnt2.mem.data(), lp_cnt.mem.size()) == 0);
+        }
+    }
+}
+
+TEST(op_ernie_latent_need_refuses_before_any_store) {
+    const int64_t width = 4, W = 2, cap = 3;
+    T slots(RAD_I32, {2, width});
+    T need(RAD_I32, {W * cap}), sl2(RAD_I32, {2, width}), lp_cnt(RAD_I32, {W});
+    auto fill5a = [&]() {
+        for (auto& b : need.mem) b = 0x5A;
+        for (auto& b : sl2.mem) b = 0x5A;
+        for (auto& b : lp_cnt.mem) b = 0x5A;
+    };
+    auto unchanged5a = [&]() {
+        for (auto b : need.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (auto b : sl2.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    };
+    /* lp_cnt is the one output a data refusal still defines: 0, so a consumer moves nothing. */
+    auto zero_cnt = [&]() {
+        for (int o = 0; o < W; ++o) CHECK_EQ(lp_cnt.iat(o), 0);
+    };
+    slots.n({-2, 0, 1, 2, 3, 4, 5, 6});                 /* a slot below -1 */
+    fill5a();
+    A a; a.t(slots).t(need).t(sl2).t(lp_cnt).i("M", 2).i("width", width).i("world", W).i("block_size", 4);
+    CHECK_EQ(run("ernie_latent_need", a), RAD_E_SHAPE);
+    unchanged5a();
+    zero_cnt();
+    slots.n({0, 2, 4, 6, 1, 3, 5, 7});                   /* 4 distinct even slots owned by 0, cap 3 */
+    fill5a();
+    A b; b.t(slots).t(need).t(sl2).t(lp_cnt).i("M", 2).i("width", width).i("world", W).i("block_size", 4);
+    CHECK_EQ(run("ernie_latent_need", b), RAD_E_SHAPE);
+    unchanged5a();
+    zero_cnt();
+}
+
+/* The two documented refusals the first test does not reach: a need length not divisible by the world, and a
+ * zero-capacity segment (need length 0 => cap 0). Both must refuse (RAD_E_SHAPE) before a store, leaving need and
+ * sl2 byte for byte as they were. */
+TEST(op_ernie_latent_need_refuses_bad_length_and_zero_capacity) {
+    const int64_t width = 4, M = 2;
+    T slots(RAD_I32, {M, width}); slots.n({0, 1, 2, 3, 4, 5, 6, 7});
+    /* need length 3 with world 2: 3 % 2 != 0 */
+    {
+        T need(RAD_I32, {3}), sl2(RAD_I32, {M, width}), lp_cnt(RAD_I32, {2});
+        for (auto& b : need.mem) b = 0x5A;
+        for (auto& b : sl2.mem) b = 0x5A;
+        for (auto& b : lp_cnt.mem) b = 0x5A;
+        A a; a.t(slots).t(need).t(sl2).t(lp_cnt).i("M", M).i("width", width).i("world", 2).i("block_size", 4);
+        CHECK_EQ(run("ernie_latent_need", a), RAD_E_SHAPE);
+        for (auto b : need.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (auto b : sl2.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (auto b : lp_cnt.mem) CHECK_EQ(b, (uint8_t)0x5A);   /* a geometry refusal leaves lp_cnt alone */
+    }
+    /* need length 0 with world 2: 0 % 2 == 0 but cap 0 */
+    {
+        T need(RAD_I32, {0}), sl2(RAD_I32, {M, width}), lp_cnt(RAD_I32, {2});
+        for (auto& b : sl2.mem) b = 0x5A;
+        for (auto& b : lp_cnt.mem) b = 0x5A;
+        A a; a.t(slots).t(need).t(sl2).t(lp_cnt).i("M", M).i("width", width).i("world", 2).i("block_size", 4);
+        CHECK_EQ(run("ernie_latent_need", a), RAD_E_SHAPE);
+        for (auto b : sl2.mem) CHECK_EQ(b, (uint8_t)0x5A);
+        for (auto b : lp_cnt.mem) CHECK_EQ(b, (uint8_t)0x5A);
+    }
+}
+
+/* S2C5: block_size is a REQUIRED param (1..64, a multiple of world) a DEVICE need kernel reads to split a
+ * slot into page and offset and to size its two-level page / offset bitmap at declare; max_ctx and max_seqs
+ * are optional (absent = 0) and bound that scratch. libref has no scratch, so max_ctx / max_seqs do not
+ * change the list or the remap, but block_size is required and only its geometry (and the bounds') refuses:
+ * an omitted block_size, one outside 1..64, one not dividing the world, or a negative bound, each before any
+ * store. The shape callback requires the same block_size and refuses the same geometries. The omitted-block_size
+ * case is the dispatch-level regression: the schema now carries block_size as required, so a launch without it
+ * is refused (RAD_E_SHAPE) rather than admitted and then rejected by the device launcher. */
+TEST(op_ernie_latent_need_block_size_required_bounds_optional) {
+    const int64_t M = 8, width = 4, W = 2, cap = 640;
+    std::vector<int64_t> sv((size_t)(M * width));
+    uint32_t s = 0xC0FFEEu;
+    for (int64_t i = 0; i < M * width; ++i) {
+        s = s * 1664525u + 1013904223u;
+        const int64_t u = (int64_t)((s >> 8) % 100u);
+        sv[(size_t)i] = u < 15 ? -1 : (int64_t)((s >> 8) % (uint32_t)cap);
+    }
+    T slots(RAD_I32, {M, width}); slots.n(sv);
+    T need(RAD_I32, {W * cap}), sl2(RAD_I32, {M, width}), lp_cnt(RAD_I32, {W});
+    T need2(RAD_I32, {W * cap}), sl2b(RAD_I32, {M, width}), lp_cnt2(RAD_I32, {W});
+    /* (a) block_size required: omitted refuses (RAD_E_SHAPE) before any store, the pre-fill kept */
+    {
+        for (auto& x : need.mem) x = 0x5A;
+        for (auto& x : sl2.mem) x = 0x5A;
+        for (auto& x : lp_cnt.mem) x = 0x5A;
+        A a; a.t(slots).t(need).t(sl2).t(lp_cnt).i("M", M).i("width", width).i("world", W);
+        CHECK_EQ(run("ernie_latent_need", a), RAD_E_SHAPE);
+        for (auto x : need.mem) CHECK_EQ(x, (uint8_t)0x5A);
+        for (auto x : sl2.mem) CHECK_EQ(x, (uint8_t)0x5A);
+        for (auto x : lp_cnt.mem) CHECK_EQ(x, (uint8_t)0x5A);
+    }
+    /* (b) with block_size, max_ctx / max_seqs absent vs present: need, sl2 and lp_cnt are identical (the bounds do not change the result) */
+    A a; a.t(slots).t(need).t(sl2).t(lp_cnt).i("M", M).i("width", width).i("world", W).i("block_size", 8);
+    REQUIRE_EQ(run("ernie_latent_need", a), RAD_OK);
+    A b; b.t(slots).t(need2).t(sl2b).t(lp_cnt2).i("M", M).i("width", width).i("world", W)
+             .i("block_size", 8).i("max_ctx", 4096).i("max_seqs", 16);
+    REQUIRE_EQ(run("ernie_latent_need", b), RAD_OK);
+    /* only the tensor bytes: T allocates dt_bytes(n) + 8 guard bytes, and part (a) pre-filled need / sl2 with
+     * 0x5A through those guards while need2 / sl2b are zeroed, so a memcmp over mem.size() would compare the
+     * guards too and fail on bytes the op never writes */
+    const size_t need_n = (size_t)dt_bytes(RAD_I32, W * cap), sl2_n = (size_t)dt_bytes(RAD_I32, M * width);
+    CHECK_EQ(std::memcmp(need.mem.data(), need2.mem.data(), need_n), 0);
+    CHECK_EQ(std::memcmp(sl2.mem.data(), sl2b.mem.data(), sl2_n), 0);
+    CHECK_EQ(std::memcmp(lp_cnt.mem.data(), lp_cnt2.mem.data(), (size_t)dt_bytes(RAD_I32, W)), 0);
+    /* (c) a bad block_size or a negative bound refuses (RAD_E_SHAPE) before any store: need, sl2 and lp_cnt keep their pre-fill. Each case
+     * carries exactly ONE invalid parameter: block_size is required, so a case about max_ctx / max_seqs still passes a valid
+     * block_size (8, a multiple of W) -- otherwise it would refuse for the missing block_size and never reach the bound. */
+    struct C { const char* key; int64_t v; };
+    const C bad[] = {{"block_size", 0}, {"block_size", 3}, {"block_size", -1}, {"block_size", 65},
+                     {"max_ctx", -1}, {"max_seqs", -1}};
+    for (const C& c : bad) {
+        for (auto& x : need.mem) x = 0x5A;
+        for (auto& x : sl2.mem) x = 0x5A;
+        for (auto& x : lp_cnt.mem) x = 0x5A;
+        A e; e.t(slots).t(need).t(sl2).t(lp_cnt).i("M", M).i("width", width).i("world", W);
+        if (std::strcmp(c.key, "block_size")) e.i("block_size", 8);   /* valid: only c.key is invalid */
+        e.i(c.key, c.v);
+        CHECK_EQ(run("ernie_latent_need", e), RAD_E_SHAPE);
+        for (auto x : need.mem) CHECK_EQ(x, (uint8_t)0x5A);
+        for (auto x : sl2.mem) CHECK_EQ(x, (uint8_t)0x5A);
+        for (auto x : lp_cnt.mem) CHECK_EQ(x, (uint8_t)0x5A);
+    }
+    /* (d) the shape callback requires the same block_size and refuses the same geometries (and a negative bound) */
+    const RadKernelInfo* k = kern("ernie_latent_need");
+    REQUIRE(k != nullptr && k->opd_shape != nullptr);
+    auto call = [&](std::vector<RadParam> p) {
+        RadOpdDesc d{};
+        return k->opd_shape(p.data(), (int)p.size(), 0, &d);
+    };
+    auto base = [&]() {
+        std::vector<RadParam> p;
+        auto add = [&](const char* key, int64_t v) { RadParam q{}; q.key = key; q.kind = RAD_P_INT; q.ival = v; p.push_back(q); };
+        add("M", 3); add("width", width); add("world", W);   /* the shape table's entry: M 3, width 12, world 2 */
+        return p;
+    };
+    auto add = [](std::vector<RadParam>& p, const char* key, int64_t v) {
+        RadParam q{}; q.key = key; q.kind = RAD_P_INT; q.ival = v; p.push_back(q);
+    };
+    CHECK_EQ(call(base()), RAD_E_UNSUPPORTED);                               /* block_size absent: required */
+    { auto p = base(); add(p, "block_size", 0); CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }    /* 0 */
+    { auto p = base(); add(p, "block_size", 3); CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }    /* 3 % 2 != 0 */
+    { auto p = base(); add(p, "block_size", 65); CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }   /* > 64 */
+    { auto p = base(); add(p, "block_size", 8); CHECK_EQ(call(p), RAD_OK); }
+    { auto p = base(); add(p, "block_size", 8); add(p, "max_ctx", 4096); add(p, "max_seqs", 16);
+      CHECK_EQ(call(p), RAD_OK); }
+    { auto p = base(); add(p, "block_size", 8); add(p, "max_ctx", -1); CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }
+    { auto p = base(); add(p, "block_size", 8); add(p, "max_seqs", -1); CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }
+    { auto p = base(); add(p, "block_size", -1); CHECK_EQ(call(p), RAD_E_UNSUPPORTED); }
+}
+
+TEST(op_ernie_latent_pack_copies_owned_rows_zero_pads_and_refuses_foreign) {
+    const int64_t W = 4, rank = 1, bs = 8, pages = 3, Rw = 20, R = Rw * W, cap = 6;   /* R 80 */
+    T cache(RAD_U8, {pages, 1, bs, Rw});
+    for (size_t idx = 0; idx < cache.mem.size(); ++idx) {
+        const int64_t page = (int64_t)(idx / (size_t)(bs * Rw)), i = (int64_t)(idx % (size_t)(bs * Rw));
+        cache.mem[idx] = (uint8_t)((page * 131 + i * 7 + 1) & 0xff);
+    }
+    std::vector<int64_t> nv((size_t)(W * cap));
+    for (int o = 0; o < W; ++o)
+        for (int64_t k = 0; k < cap; ++k) nv[(size_t)(o * cap + k)] = o;   /* each segment a valid slot of its owner */
+    const int64_t seg1[6] = {1, 5, 9, 21, -1, -1};
+    for (int64_t k = 0; k < cap; ++k) nv[(size_t)(rank * cap + k)] = seg1[k];
+    T need(RAD_I32, {W * cap}); need.n(nv);
+    T send(RAD_U8, {cap, R});
+    A a; a.t(need).t(cache).t(send).i("world", W).i("rank", rank).i("block_size", bs);
+    CHECK_OK(run("ernie_latent_pack", a));
+    for (int64_t k = 0; k < cap; ++k) {
+        const int64_t sl = seg1[k];
+        uint8_t* row = &send.mem[(size_t)k * (size_t)R];
+        if (sl < 0) {
+            for (int64_t c = 0; c < R; ++c) CHECK_EQ(row[c], (uint8_t)0);
+        } else {
+            const size_t off = (size_t)(sl / bs) * (size_t)(bs * Rw) + (size_t)((sl % bs) / W) * (size_t)R;
+            CHECK_EQ(std::memcmp(row, &cache.mem[off], (size_t)R), 0);
+        }
+    }
+    auto refuses = [&](int64_t bad) {
+        for (auto& b : send.mem) b = 0x5A;
+        nv[(size_t)(rank * cap)] = bad;
+        T need2(RAD_I32, {W * cap}); need2.n(nv);
+        A b; b.t(need2).t(cache).t(send).i("world", W).i("rank", rank).i("block_size", bs);
+        CHECK_EQ(run("ernie_latent_pack", b), RAD_E_SHAPE);
+        for (auto x : send.mem) CHECK_EQ(x, (uint8_t)0x5A);
+        nv[(size_t)(rank * cap)] = seg1[0];   /* restore */
+    };
+    refuses(2);      /* foreign: 2 % 4 != rank 1 */
+    refuses(24);     /* == pages * block_size, past the pool */
+    refuses(-2);     /* below -1 */
+}
+
+/* The refusal above puts the bad slot at the FIRST entry of the rank's segment, so an op that validated and copied
+ * each entry in one loop would still pass it. Here the first entry is a VALID slot this rank owns and only the LAST
+ * entry of the segment is bad, for each kind of invalid slot the op refuses; the op must refuse (RAD_E_SHAPE) AND
+ * leave the whole send buffer at its sentinel -- a single byte written before the bad entry would show. */
+TEST(op_ernie_latent_pack_validates_later_entry_before_any_write) {
+    const int64_t W = 4, rank = 1, bs = 8, pages = 3, Rw = 20, R = Rw * W, cap = 6;   /* R 80, slots 24 */
+    T cache(RAD_U8, {pages, 1, bs, Rw});
+    for (size_t idx = 0; idx < cache.mem.size(); ++idx)
+        cache.mem[idx] = (uint8_t)((idx * 7 + 1) & 0xff);
+    std::vector<int64_t> nv((size_t)(W * cap));
+    for (int o = 0; o < W; ++o)
+        for (int64_t k = 0; k < cap; ++k) nv[(size_t)(o * cap + k)] = o;   /* each segment a valid slot of its owner */
+    CHECK_EQ(nv[(size_t)(rank * cap)], rank);                                /* the first entry is valid and owned by this rank */
+    auto refuses = [&](int64_t bad) {
+        nv[(size_t)(rank * cap + (cap - 1))] = bad;                         /* only the LAST entry of the segment is bad */
+        T need(RAD_I32, {W * cap}); need.n(nv);
+        T send(RAD_U8, {cap, R});
+        for (auto& b : send.mem) b = 0x5A;                                  /* the sentinel the refusal must preserve */
+        A b; b.t(need).t(cache).t(send).i("world", W).i("rank", rank).i("block_size", bs);
+        CHECK_EQ(run("ernie_latent_pack", b), RAD_E_SHAPE);
+        for (auto x : send.mem) CHECK_EQ(x, (uint8_t)0x5A);                /* not a byte written: the segment is validated before the copy */
+        nv[(size_t)(rank * cap + (cap - 1))] = rank;                       /* restore a valid last entry */
+    };
+    refuses(2);      /* foreign: 2 % 4 != rank 1, but 2 is inside the pool */
+    refuses(24);     /* == pages * block_size, one past the pool */
+    refuses(-2);     /* below -1 */
+}
+
+TEST(latent_split_pipeline_reproduces_replicated_attention_bitwise) {
+    const int64_t L = 512, R = 64, qb = 128, bs = 16, pages = 6, H = 2, width = 24, M = 8;
+    const LatFx fx(L, R, qb);                          /* rowb 656 */
+    const int64_t nslots = pages * bs, cap = 96;       /* 96 slots */
+    /* shared inputs, built once before the threads */
+    T src(RAD_BF16, {nslots, L + R});
+    for (int64_t sl = 0; sl < nslots; ++sl) {
+        const auto v = lat_row(fx, (uint32_t)(sl + 1), 1.0f);
+        for (int64_t c = 0; c < L + R; ++c) st_dt(RAD_BF16, src.t.data, sl * (L + R) + c, v[(size_t)c]);
+    }
+    T slotmap(RAD_I32, {nslots});                      /* a fixed permutation of 0..95: all rows stored */
+    {
+        std::vector<int64_t> perm((size_t)nslots);
+        for (int64_t i = 0; i < nslots; ++i) perm[(size_t)i] = i;
+        uint32_t s = 7u;
+        for (int64_t i = nslots - 1; i > 0; --i) {
+            s = s * 1664525u + 1013904223u;
+            const int64_t j = (int64_t)((s >> 8) % (uint32_t)(i + 1));
+            std::swap(perm[(size_t)i], perm[(size_t)j]);
+        }
+        slotmap.n(perm);
+    }
+    T slots(RAD_I32, {M, width});                      /* up to 16 distinct, then up to 8 more, a few -1 pads */
+    {
+        uint32_t s = 424242u;
+        auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (int64_t)((s >> 8) % (uint32_t)nslots); };
+        for (int64_t m = 0; m < M; ++m) {
+            std::set<int64_t> used;
+            int64_t j = 0;
+            for (; j < 16; ++j) { int64_t v; do { v = rnd(); } while (!used.insert(v).second); st_int(RAD_I32, slots.t.data, m * width + j, v); }
+            for (; j < width; ++j) st_int(RAD_I32, slots.t.data, m * width + j, rnd());   /* repeats across rows allowed */
+            if (m % 3 == 0) st_int(RAD_I32, slots.t.data, m * width + (width - 1), -1);
+            if (m % 4 == 0) st_int(RAD_I32, slots.t.data, m * width + (width - 2), -1);
+        }
+    }
+    T q(RAD_BF16, {M, H * L}), qr(RAD_BF16, {M, H * R}), sink(RAD_F32, {H});
+    {
+        uint32_t s = 99u;
+        auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (float)((s >> 8) & 0xffff) / 65535.0f * 2.0f - 1.0f; };
+        for (int64_t i = 0; i < M * H * L; ++i) st_dt(RAD_BF16, q.t.data, i, rnd());
+        for (int64_t i = 0; i < M * H * R; ++i) st_dt(RAD_BF16, qr.t.data, i, rnd());
+        for (int64_t h = 0; h < H; ++h) st_dt(RAD_F32, sink.t.data, h, 0.1f * (float)h);
+    }
+    /* the replicated reference: unsplit store, then attention */
+    T full(RAD_U8, {pages, 1, bs, fx.rowb});
+    A st; st.t(src).t(slotmap).t(full).i("M", nslots).i("latent_dim", L).i("rope_dim", R).i("block_size", bs).i("quant_block", qb);
+    REQUIRE_EQ(run("ernie_mla_latent_store", st), RAD_OK);
+    T out_ref(RAD_BF16, {M, H * L});
+    A ra; ra.t(q).t(qr).t(full).t(slots).t(sink).t(out_ref).i("M", M).i("heads", H).i("latent_dim", L)
+            .i("rope_dim", R).i("block_size", bs).i("width", width).d("scale", 0.05).s("kv_layout", "fp8_ds_mla").i("quant_block", qb);
+    REQUIRE_EQ(run("ernie_mla_sparse_attn", ra), RAD_OK);
+
+    struct PR {
+        T split, need, sl2, send, stage, out, lp_cnt;
+        int st = 0;
+        PR(int w, int64_t pg, int64_t b, int64_t rowb, int64_t m, int64_t h, int64_t l, int64_t wd, int64_t cp)
+            : split(RAD_U8, {pg, 1, b, rowb / w}), need(RAD_I32, {w * cp}), sl2(RAD_I32, {m, wd}),
+              send(RAD_U8, {cp, rowb}), stage(RAD_U8, {w * cp / b, 1, b, rowb}), out(RAD_BF16, {m, h * l}),
+              lp_cnt(RAD_I32, {w}) {}
+    };
+    for (int W : {2, 4, 8}) {
+        std::vector<PR> pr;
+        pr.reserve((size_t)W);
+        for (int r = 0; r < W; ++r) pr.emplace_back(W, pages, bs, fx.rowb, M, H, L, width, cap);
+        auto body = [&](int r) {
+            A sa; sa.t(src).t(slotmap).t(pr[(size_t)r].split).i("M", nslots).i("latent_dim", L).i("rope_dim", R)
+                     .i("block_size", bs).i("quant_block", qb).i("split_world", W).i("split_rank", r);
+            const int s1 = run("ernie_mla_latent_store", sa, r, W);
+            A na; na.t(slots).t(pr[(size_t)r].need).t(pr[(size_t)r].sl2).t(pr[(size_t)r].lp_cnt)
+                     .t(pr[(size_t)r].split)   /* the optional cache operand: this layer's split kv_latent, shape[0] = pages */
+                     .i("M", M).i("width", width).i("world", W).i("block_size", bs);
+            const int s2 = run("ernie_latent_need", na, r, W);
+            A pa; pa.t(pr[(size_t)r].need).t(pr[(size_t)r].split).t(pr[(size_t)r].send).t(pr[(size_t)r].lp_cnt)
+                     .i("world", W).i("rank", r).i("block_size", bs);
+            const int s3 = run("ernie_latent_pack", pa, r, W);
+            /* the counted gather: only each owner's lp_cnt[r] rows move, and the staging bytes the attention
+             * reads are the uncounted gather's (the rows past a count are never named by sl2) */
+            A ga; ga.t(pr[(size_t)r].send).t(pr[(size_t)r].stage).t(pr[(size_t)r].lp_cnt)
+                     .i("world_size", W).i("numel", cap * fx.rowb).s("dtype", "u8").i("count_unit", fx.rowb);
+            const int s4 = run("all_gather", ga, r, W);
+            A aa; aa.t(q).t(qr).t(pr[(size_t)r].stage).t(pr[(size_t)r].sl2).t(sink).t(pr[(size_t)r].out).i("M", M).i("heads", H)
+                     .i("latent_dim", L).i("rope_dim", R).i("block_size", bs).i("width", width).d("scale", 0.05)
+                     .s("kv_layout", "fp8_ds_mla").i("quant_block", qb);
+            const int s5 = run("ernie_mla_sparse_attn", aa, r, W);
+            pr[(size_t)r].st = s1 < 0 ? s1 : s2 < 0 ? s2 : s3 < 0 ? s3 : s4 < 0 ? s4 : s5;
+        };
+        std::vector<std::thread> th;
+        for (int r = 0; r < W; ++r) th.emplace_back(body, r);
+        for (auto& t : th) t.join();
+        for (int r = 0; r < W; ++r) CHECK_OK(pr[(size_t)r].st);
+        /* need, sl2 and lp_cnt are identical on every rank */
+        for (int r = 1; r < W; ++r) {
+            CHECK_EQ(std::memcmp(pr[0].need.mem.data(), pr[(size_t)r].need.mem.data(), pr[0].need.mem.size()), 0);
+            CHECK_EQ(std::memcmp(pr[0].sl2.mem.data(), pr[(size_t)r].sl2.mem.data(), pr[0].sl2.mem.size()), 0);
+            CHECK_EQ(std::memcmp(pr[0].lp_cnt.mem.data(), pr[(size_t)r].lp_cnt.mem.data(), pr[0].lp_cnt.mem.size()), 0);
+        }
+        /* lp_cnt is the per-owner distinct count: owner o's list in need is exactly lp_cnt[o] long */
+        for (int o = 0; o < W; ++o) {
+            const int64_t n = pr[0].lp_cnt.iat(o);
+            CHECK(n >= 0 && n <= cap);
+            for (int64_t k = 0; k < n; ++k) CHECK(pr[0].need.iat(o * cap + k) >= 0);
+            for (int64_t k = n; k < cap; ++k) CHECK_EQ(pr[0].need.iat(o * cap + k), -1);
+        }
+        /* staging row sl2[m][j] holds the full row of slot slots[m][j] */
+        for (int r = 0; r < W; ++r)
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t j = 0; j < width; ++j) {
+                    const int64_t idx = pr[(size_t)r].sl2.iat(m * width + j);
+                    if (idx < 0) continue;
+                    const int64_t slot = slots.iat(m * width + j);
+                    CHECK_EQ(std::memcmp(&pr[(size_t)r].stage.mem[(size_t)idx * (size_t)fx.rowb],
+                                         &full.mem[(size_t)slot * (size_t)fx.rowb], (size_t)fx.rowb), 0);
+                }
+        /* every rank's attention is bit-identical to the replicated reference */
+        for (int r = 0; r < W; ++r)
+            CHECK_EQ(std::memcmp(pr[(size_t)r].out.mem.data(), out_ref.mem.data(), (size_t)(M * H * L * 2)), 0);
+    }
 }
 
 /* The scale rule at its boundaries: a tile whose absmax is exactly 448 * 2^k takes 2^k (the largest code, 448, is representable), one ulp of
@@ -9548,6 +10063,61 @@ TEST(op_collectives_world2) {
     /* After the reduce both ranks hold the same values, so the gather is four copies of them. */
     CHECK_EQ(g0.at(0), 11.0f); CHECK_EQ(g0.at(2), 11.0f);
     CHECK_EQ(g1.at(1), 22.0f); CHECK_EQ(g1.at(3), 22.0f);
+}
+
+/* The optional `counts` operand (i32 [world]): counts[r] units of `count_unit` elements (default 1) of x's
+ * dtype rank r contributes. Every rank passes the SAME vector (the plugin computes it identically on each).
+ * A count is clamped to numel; with `row` it is floored to whole rows, otherwise rounded UP to whole 16-byte
+ * words (the device's copy unit), libref and the device alike. The counted prefix is byte-identical to the uncounted gather's; the rest of y is untouched. */
+static bool u8_kept(const std::vector<uint8_t>& m, int64_t b0, int64_t b1, uint8_t fill) {
+    for (int64_t i = b0; i < b1; ++i) if (m[(size_t)i] != fill) return false;
+    return true;
+}
+TEST(op_all_gather_counts) {
+    const int64_t nel = 64;   /* u8: 4 words per rank */
+    /* world 1: the count bounds the local copy; 40 bytes round up to 3 words (48) */
+    {
+        T x(RAD_U8, {nel}); for (int64_t i = 0; i < nel; ++i) x.mem[(size_t)i] = (uint8_t)(i + 1);
+        T y(RAD_U8, {nel}); for (auto& v : y.mem) v = 0x5A;
+        T c(RAD_I32, {1}); c.n({40});
+        A a; a.t(x).t(y).t(c).i("world_size", 1).i("numel", nel).s("dtype", "u8");
+        CHECK_OK(run("all_gather", a));
+        for (int64_t i = 0; i < 48; ++i) CHECK_EQ((int)y.mem[(size_t)i], (int)(i + 1));
+        CHECK(u8_kept(y.mem, 48, nel, 0x5A));
+        /* a count past the message clamps to it */
+        T y2(RAD_U8, {nel});
+        T c2(RAD_I32, {1}); c2.n({999});
+        A b; b.t(x).t(y2).t(c2).i("world_size", 1).i("numel", nel).s("dtype", "u8");
+        CHECK_OK(run("all_gather", b));
+        for (int64_t i = 0; i < nel; ++i) CHECK_EQ((int)y2.mem[(size_t)i], (int)(i + 1));
+    }
+    /* world 2, identical counts {1 row, 3 rows} with count_unit 16 (rows of 16 bytes): rank 0 moves 16 bytes,
+     * rank 1 48; the rest of each rank's slice keeps its pre-fill */
+    {
+        T x0(RAD_U8, {nel}), x1(RAD_U8, {nel});
+        for (int64_t i = 0; i < nel; ++i) { x0.mem[(size_t)i] = (uint8_t)(i + 1); x1.mem[(size_t)i] = (uint8_t)(100 + i); }
+        T y0(RAD_U8, {2 * nel}), y1(RAD_U8, {2 * nel});
+        for (auto& v : y0.mem) v = 0x5A;
+        for (auto& v : y1.mem) v = 0x5A;
+        T c0(RAD_I32, {2}), c1(RAD_I32, {2}); c0.n({1, 3}); c1.n({1, 3});
+        int st[2] = {0, 0};
+        auto body = [&](int r, T& x, T& y, T& c) {
+            A a; a.t(x).t(y).t(c).i("world_size", 2).i("numel", nel).s("dtype", "u8").i("count_unit", 16);
+            st[r] = run("all_gather", a, r, 2);
+        };
+        std::thread t0(body, 0, std::ref(x0), std::ref(y0), std::ref(c0));
+        std::thread t1(body, 1, std::ref(x1), std::ref(y1), std::ref(c1));
+        t0.join(); t1.join();
+        CHECK_OK(st[0]); CHECK_OK(st[1]);
+        for (int r = 0; r < 2; ++r) {
+            T& y = r ? y1 : y0;
+            for (int64_t i = 0; i < 16; ++i) CHECK_EQ((int)y.mem[(size_t)i], (int)(i + 1));
+            CHECK(u8_kept(y.mem, 16, nel, 0x5A));
+            for (int64_t i = 0; i < 48; ++i) CHECK_EQ((int)y.mem[(size_t)(nel + i)], (int)(100 + i));
+            CHECK(u8_kept(y.mem, nel + 48, 2 * nel, 0x5A));
+        }
+    }
+    /* counts is optional: absent, the gather is byte-identical to the old one (checked by every other case) */
 }
 
 /* ================================================================== sampling */
@@ -14692,6 +15262,11 @@ std::vector<Geo> geometries() {
                                        .s("dtype", "bf16")),
         G("gated_quant_fp8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "bf16")
                                      .s("act", "silu")),
+        /* gate_quant_fp8's own operands: the gate `g` and the up `x` are separate [M, n] tensors
+         * (ref_gate_quant_fp8_shape), so the geometry is gated_quant_fp8's with the packed plane
+         * split in two -- the shape callback is what sizes them. */
+        G("gate_quant_fp8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "bf16")
+                                    .s("act", "sigmoid")),
         G("gemm_nt_q_gated", "M", 3, a.i("M", R).i("N", 32).i("K", 128).i("group", 128)
                                      .s("dtype", "fp8a8").s("act", "silu")),
         G("dflash_select", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
@@ -14814,6 +15389,8 @@ std::vector<Geo> geometries() {
                                             .i("block_size", 4).i("num_pages", 5).i("width", 6)
                                             .d("scale", 0.25).s("kv_layout", "fp8_ds_mla").i("quant_block", 4)),
         G("ernie_mla_latent_store", "M", 3, a.i("M", R).i("latent_dim", 8).i("rope_dim", 4).i("block_size", 4).i("quant_block", 4)),
+        G("ernie_latent_need", "M", 3, a.i("M", R).i("width", 12).i("world", 2).i("block_size", 4)),
+        G("ernie_latent_pack", "block_size", 4, a.i("world", 2).i("rank", 0).i("block_size", R)),
         G("ernie_hca_state_write", "M", 3, a.i("M", R).i("ratio", 4).i("head_dim", 8)),
         G("ernie_hca_compress", "M", 3, a.i("M", R).i("ratio", 4).i("head_dim", 8).i("rope_dim", 4)
                                          .d("eps", 1e-6).d("theta", 160000.0).i("quant_block", 4)),

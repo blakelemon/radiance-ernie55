@@ -59,12 +59,45 @@
  * every emitted token is the target's own; at temperature 0 the text matches a plain run as far
  * as the logits do, and a verify row's logits are computed at an M that moves with the window
  * (see accept.h).
+ *
+ * ------------------------------------------------------------------ experiment switches
+ * Four environment variables, read once in DraftController::configure, separate the candidate
+ * causes of the two prose modes measured on the cards (about 330 or 300 tokens a second at 8
+ * streams, the first run after a launch drafting shallow). Each is off by default and an unset or
+ * invalid value leaves the behaviour bit for bit as it was; they change only how many draft rows a
+ * step verifies, never which tokens are emitted.
+ *
+ *   RADIANCE_DRAFT_COST_FIT=1
+ *       A. StepCost prices a row count outside the timed ones on a least-squares line through all
+ *       the timed keys (slope clamped to [0, the prior's slope]) instead of the nearest key scaled
+ *       by the prior's shape. Default 0: the prior's ratio. Tests the path dependence of a cost
+ *       model that only ever measures the row counts it chose (step_cost.h, set_fit).
+ *   RADIANCE_DRAFT_COST_WARM=N   (integer 1..1024; default 0, off)
+ *       B. Cold start: the first N valid step_time samples after configure feed neither cost_ nor
+ *       depth 0's per-class statistics, so a launch's first steps cannot anchor an extrapolation.
+ *   RADIANCE_DRAFT_PRIOR_HALFLIFE=X   (double 1..1024; default kPriorHalfLifeSeqs)
+ *   RADIANCE_DRAFT_PRIOR_MINSEQS=N    (integer 1..64; default kPriorMinSeqs)
+ *       C. The acceptance prior's rate and how many finished sequences it needs: the global,
+ *       content-blind prior that new sequences start from.
+ *   RADIANCE_DRAFT_TRACE=N   (integer 1..100000; default 0, off)
+ *       D. Every N-th plan_step that plans a drafting step prints one line to stderr, prefix
+ *       `radiance: draft ctl:`: the cycle, the step's sequences and rows, D and the previous D,
+ *       the query rows, then per depth its expected tokens, cost and samples, the prior per depth,
+ *       and the three switch states above.
  */
 #pragma once
 #include "rad_core.h"
 #include "step_cost.h"
 
+#include <string>
+
 namespace rad {
+
+/* The experiment switches' parser (draft.cpp): `v` is an environment value or null. Null, empty,
+ * not a number, a trailing character, or a value outside [lo, hi] all mean unset: `def`. Free and
+ * pure so a test can call it without setenv. */
+int    draft_env_int(const char* v, int lo, int hi, int def);
+double draft_env_real(const char* v, double lo, double hi, double def);
 
 /* libr4d's decode kernel serves up to 64 query rows, the verify-step band (spec §10), so 64 is
  * the largest window any batch can carry. */
@@ -174,6 +207,42 @@ public:
 
     int  configure(const Params& p);
     const Params& params() const { return p_; }
+
+    /* The experiment switches (the block at the top of this file) as configure reads them, for
+     * tests: `cost_warm` valid step_time samples left out (B), and the acceptance prior's
+     * half-life in sequences and the finished sequences it needs (C). A value <= 0 keeps the
+     * default, as an unset variable does; the warm counter restarts. */
+    void set_experiment_for_test(int cost_warm, double prior_half_life, int prior_min_seqs) {
+        cost_warm_ = cost_warm > 0 ? (cost_warm > 1024 ? 1024 : cost_warm) : 0;
+        cost_warm_seen_ = 0;
+        if (prior_half_life >= 1.0)
+            prior_half_life_ = prior_half_life > 1024.0 ? 1024.0 : prior_half_life;
+        if (prior_min_seqs >= 1) prior_min_seqs_ = prior_min_seqs > 64 ? 64 : prior_min_seqs;
+    }
+    /* The three states as they stand, for the trace line and for tests. */
+    bool    cost_fit() const { return cost_.fit(); }
+    bool    plain_cost_fit() const { return plain_.fit(); }
+    int     cost_warm() const { return cost_warm_; }
+    double  prior_half_life() const { return prior_half_life_; }
+    int64_t prior_min_seqs() const { return prior_min_seqs_; }
+    int     trace_interval() const { return trace_; }
+    /* Test capture for the trace lines. The sink is null in normal operation, so trace_step still
+     * writes to stderr; setting it never changes the cadence or the controller's state. */
+    void    set_trace_sink_for_test(std::string* sink) { trace_sink_ = sink; }
+    /* For tests (B): that the cold-start warm-up leaves the rest of step_time's bookkeeping
+     * alone too -- samples cost_ took (timed_), and depth 0's per-class drafting-step counts
+     * (dn_, dtn_) summed over the row classes, which is 0 only if every class is untouched. */
+    int64_t timed_samples() const { return timed_; }
+    int64_t depth0_step_samples_for_test() const {
+        int64_t n = 0;
+        for (int c = 0; c < kCostClasses; ++c) n += dn_[c];
+        return n;
+    }
+    int64_t depth0_token_samples_for_test() const {
+        int64_t n = 0;
+        for (int c = 0; c < kCostClasses; ++c) n += dtn_[c];
+        return n;
+    }
 
     /* The draft depth for the next step; 0 means do not speculate. Constant: under the adaptive
      * policy it is the ceiling, and window_for() is the window. */
@@ -322,6 +391,18 @@ private:
     /* T(R): drafting steps' times by query rows. */
     StepCost cost_{kRowCost};
     int64_t timed_ = 0;                           /* samples cost_ took */
+    /* B: the first cost_warm_ valid step_time samples after configure are the cold start and are
+     * not samples (cost_warm_seen_ counts them). 0 is off. */
+    int     cost_warm_ = 0;
+    int64_t cost_warm_seen_ = 0;
+    /* C: the acceptance prior's half-life in sequences and the finished sequences it needs
+     * (kPriorHalfLifeSeqs, kPriorMinSeqs by default). */
+    double  prior_half_life_ = kPriorHalfLifeSeqs;
+    int64_t prior_min_seqs_ = kPriorMinSeqs;
+    /* D: trace every trace_-th drafting plan_step to stderr; 0 is off. */
+    int     trace_ = 0;
+    int64_t trace_seen_ = 0;
+    std::string* trace_sink_ = nullptr;            /* tests only; null writes to stderr */
     /* Depth 0. step_d_ stays the drafting depth (the policy above); zero_ says D is 0
      * instead. A probe runs probe_left_ more cycles at probe_d_ (0: a plain probe from drafting;
      * else the drafting depth, from 0). */
@@ -355,6 +436,12 @@ private:
     /* Depth 0's half of plan_step: tok[d] the expected tokens and drafts[d] the drafts at each
      * depth, `plain` the rows that draft nothing. */
     void    plan_zero(const double* tok, const int* drafts, double plain, int n_rows);
+    /* D: format and emit the trace line for a drafting step, `prev_d` the depth before this one
+     * chose. The formatter always reserves room for its terminating newline. */
+    int     format_trace(char* buf, int cap, int n_seq, int n_rows, const double* tok,
+                         const int* drafts, int prev_d) const;
+    void    trace_step(int n_seq, int n_rows, const double* tok, const int* drafts,
+                       int prev_d) const;
 
     /* Fill a sequence's estimate from the prior and set its first stop. */
     void    start(DraftAdapt& s) const;

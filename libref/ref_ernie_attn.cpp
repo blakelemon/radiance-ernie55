@@ -383,22 +383,41 @@ float latent_decode(const LatentRow& g, const uint8_t* row, int64_t c) {
 
 /* ernie_mla_latent_store: the writer of that row. src [M, latent_dim + rope_dim] bf16 (the normed latent then the rotated k_pe, as
  * kv_store's two halves hold it), slot_mapping [M] i32 (slot = page * block_size + offset; -1 skips the row), cache [pages, 1,
- * block_size, row bytes] u8 INOUT. Only the named rows are written. Every slot and every latent value of a named row is checked before any store (a NaN or infinity is RAD_E_SHAPE; see the Range paragraph above). */
+ * block_size, row bytes] u8 INOUT. Only the named rows are written. Every slot and every latent value of a named row is checked before any store (a NaN or infinity is RAD_E_SHAPE; see the Range paragraph above).
+ * Token-split mode (optional split_world W / split_rank r, default 1 / 0): rank r keeps only the rows whose global slot s has s % W == r,
+ * so its cache is [pages, 1, block_size, row / W] u8 and one page holds block_size / W full rows back to back; the owned row lands at
+ * byte (s / block_size) * cache.stride[0] + ((s % block_size) / W) * row. W >= 1 and 0 <= r < W are checked on every call, whatever the
+ * geometry (W 1 with r 1 owns no slot at all, so it is refused rather than silently writing the whole cache). Slots and finiteness are
+ * validated over ALL rows on every rank, before any store. */
 int ref_ernie_mla_latent_store(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor &src = a->t[0], &sm = a->t[1], &cache = a->t[2];
     const int64_t L = p_int(a, "latent_dim", 0), R = p_int(a, "rope_dim", 0), bs = p_int(a, "block_size", 0),
                   qb = p_find(a, "quant_block") ? p_int(a, "quant_block", 0) : 128;
+    const int64_t sw = p_find(a, "split_world") ? p_int(a, "split_world", 0) : 1,
+                  sr = p_find(a, "split_rank") ? p_int(a, "split_rank", 0) : 0;
     LatentRow g;
     /* `kv_layout` (v2, optional): fp8_ds_mla (default) or i8_ds_mla; same row skeleton and size */
     const int lay = latent_layout(p_str(a, "kv_layout", "fp8_ds_mla"));
     if (!lay) return RAD_E_SHAPE;
     g.i8 = lay >= 2; g.lb = lay == 3 ? 2 : lay == 4 ? 4 : lay == 5 ? 8 : 0; g.idn = lay == 5;
-    if (bs < 1 || !g.set(L, R, qb) || src.rank != 2 || sm.rank != 1 || cache.rank != 4 || src.shape[0] < 1 ||
-        src.shape[1] != L + R || sm.shape[0] != src.shape[0] || cache.shape[0] < 1 || cache.shape[1] != 1 ||
-        cache.shape[2] != bs || cache.shape[3] != g.bytes || !pos_strides(src) || !pos_strides(sm) || !pos_strides(cache) ||
-        cache.stride[3] != 1 || cache.stride[2] != g.bytes || cache.stride[0] != bs * g.bytes || cache.shape[0] > INT32_MAX / bs)
-        return RAD_E_SHAPE;
+    /* the split parameters first, whatever the geometry: a rank outside its world owns nothing (W 1, r 1), so the call is
+     * refused instead of falling through to the unsplit branch and writing the whole cache */
+    if (sw < 1 || sr < 0 || sr >= sw) return RAD_E_SHAPE;
+    if (sw == 1) {
+        if (bs < 1 || !g.set(L, R, qb) || src.rank != 2 || sm.rank != 1 || cache.rank != 4 || src.shape[0] < 1 ||
+            src.shape[1] != L + R || sm.shape[0] != src.shape[0] || cache.shape[0] < 1 || cache.shape[1] != 1 ||
+            cache.shape[2] != bs || cache.shape[3] != g.bytes || !pos_strides(src) || !pos_strides(sm) || !pos_strides(cache) ||
+            cache.stride[3] != 1 || cache.stride[2] != g.bytes || cache.stride[0] != bs * g.bytes || cache.shape[0] > INT32_MAX / bs)
+            return RAD_E_SHAPE;
+    } else {
+        if (bs < 1 || !g.set(L, R, qb) || bs % sw != 0 || g.bytes % sw != 0 ||
+            src.rank != 2 || sm.rank != 1 || cache.rank != 4 || src.shape[0] < 1 ||
+            src.shape[1] != L + R || sm.shape[0] != src.shape[0] || cache.shape[0] < 1 || cache.shape[1] != 1 ||
+            cache.shape[2] != bs || cache.shape[3] * sw != g.bytes || !pos_strides(src) || !pos_strides(sm) || !pos_strides(cache) ||
+            cache.stride[3] != 1 || cache.stride[2] != g.bytes / sw || cache.stride[0] != bs * (g.bytes / sw) || cache.shape[0] > INT32_MAX / bs)
+            return RAD_E_SHAPE;
+    }
     if (src.dtype != RAD_BF16 || cache.dtype != RAD_U8 || (sm.dtype != RAD_I32 && sm.dtype != RAD_I64)) return RAD_E_DTYPE;
     if (!src.data || !sm.data || !cache.data) return RAD_E_INVAL;
     const int64_t M = src.shape[0], slots = cache.shape[0] * bs;
@@ -414,7 +433,10 @@ int ref_ernie_mla_latent_store(const RadArgs* a, RadStream) {
     for (int64_t m = 0; m < M; ++m) {
         const int64_t s = ld_int(sm.dtype, sm.data, m * sm.stride[0]);
         if (s < 0) continue;
-        uint8_t* row = base + (size_t)s * (size_t)g.bytes;
+        if (sw > 1 && s % sw != sr) continue;   /* token split: this rank owns only slots s with s % W == r */
+        uint8_t* row = sw > 1
+            ? base + (size_t)(s / bs) * (size_t)cache.stride[0] + (size_t)((s % bs) / sw) * (size_t)g.bytes
+            : base + (size_t)s * (size_t)g.bytes;
         for (int64_t t = 0; t < g.nt; ++t) {
             float amax = 0.0f;
             for (int64_t c = t * g.qb; c < (t + 1) * g.qb; ++c) amax = std::max(amax, std::fabs(ldt(&src, m * src.stride[0] + c * src.stride[1])));

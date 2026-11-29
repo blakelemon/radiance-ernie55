@@ -72,6 +72,7 @@ using r4d_moesort::wave_incl_scan_i32;
 using r4d_moesort::scatter_small_place;
 using r4d_moesort::kScatWaves;
 using r4d_moesort::scatter_small_kernel;
+using r4d_moesort::r4dchain_scatter_small;
 using r4d_moegather::kGatherSlots;
 using r4d_moegather::kGatherSelfT;
 using r4d_moegather::gather_kernel;
@@ -2549,14 +2550,32 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
     int32_t* ip = inv ? (int32_t*)inv->data : nullptr;
 
     if (T <= (long long)kScatterSmall) {
-        if (ip)
-            hipLaunchKernelGGL(scatter_small_kernel<true>, dim3(1), dim3(kScatWaves * kWave), 0,
-                               (hipStream_t)s, idp, sp, op, cp, (uint32_t)T, (uint32_t)n_expert,
-                               (int32_t)base, prot, ip);
-        else
-            hipLaunchKernelGGL(scatter_small_kernel<false>, dim3(1), dim3(kScatWaves * kWave), 0,
-                               (hipStream_t)s, idp, sp, op, cp, (uint32_t)T, (uint32_t)n_expert,
-                               (int32_t)base, prot, ip);
+        /* The chained form at decode heights (r4d_chain.h): the row moe_scatter_i32 is in kChained
+         * (r4d_rows.cpp), and the small sort is the one launch a step of up to kR4dChainMaxRows
+         * takes (M * top_k <= 1024). Above it the sort is four launches and stays plain. The row
+         * count the gate reads is the op's declared M, the step's token rows; the grid is one block
+         * whatever the slots. */
+        const bool ch = r4d_geti_or(a, "chain", 0) != 0 &&
+                        r4d_chain_rows_ok(r4d_geti_or(a, "M", (long long)T), r4d_chain_family::FLAT);
+        if (ip) {
+            if (ch)
+                hipLaunchKernelGGL(r4dchain_scatter_small<true>, dim3(1), dim3(kScatWaves * kWave),
+                                   0, (hipStream_t)s, idp, sp, op, cp, (uint32_t)T,
+                                   (uint32_t)n_expert, (int32_t)base, prot, ip);
+            else
+                hipLaunchKernelGGL(scatter_small_kernel<true>, dim3(1), dim3(kScatWaves * kWave), 0,
+                                   (hipStream_t)s, idp, sp, op, cp, (uint32_t)T,
+                                   (uint32_t)n_expert, (int32_t)base, prot, ip);
+        } else {
+            if (ch)
+                hipLaunchKernelGGL(r4dchain_scatter_small<false>, dim3(1), dim3(kScatWaves * kWave),
+                                   0, (hipStream_t)s, idp, sp, op, cp, (uint32_t)T,
+                                   (uint32_t)n_expert, (int32_t)base, prot, ip);
+            else
+                hipLaunchKernelGGL(scatter_small_kernel<false>, dim3(1), dim3(kScatWaves * kWave), 0,
+                                   (hipStream_t)s, idp, sp, op, cp, (uint32_t)T,
+                                   (uint32_t)n_expert, (int32_t)base, prot, ip);
+        }
         R4D_MOE_CHK();
         return RAD_OK;
     }

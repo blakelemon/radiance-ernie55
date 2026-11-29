@@ -2815,8 +2815,8 @@ or that slice; only the slice needs the token stride carried separately.
 
 | op | params | operands |
 |---|---|---|
-| `all_reduce` | `world_size` `numel`(range) `dtype` `exact` `min_bytes`/opt `hops`/opt `overlap`/opt | `x`:inout, `y`:out? |
-| `all_gather` | `world_size` `numel` `dtype` `row`/opt | `x` → `y` |
+| `all_reduce` | `world_size` `numel`(range) `dtype` `exact` `min_bytes`/opt `ti8_mode`/opt `hops`/opt `overlap`/opt | `x`:inout, `y`:out? |
+| `all_gather` | `world_size` `numel` `dtype` `row`/opt | `x` → `y`, `counts`:in?/opt |
 
 `exact` separates the exact sum from a lossy wire, and a caller must state it: a request that does
 not accept a lossy wire gets no kernel rather than the quantised one.
@@ -2855,6 +2855,15 @@ at declare, and the wire per launch. Absent, the plugin uses its own default.
 concatenation, rank `r`'s slice at `r * numel`. Present, the placement is row-interleaved: `x` is
 `[rows][row]` and `y` is `[rows][world_size][row]`, so a vocab-parallel candidate merge reads one
 row of gathered candidates per sampled position at a single row stride.
+
+`all_gather.counts` is optional (i32 `[world_size]`): the element count each rank contributes (bytes
+for a u8 gather). Present, the sender pushes only its first `counts[rank]` elements and the receiver
+places only `counts[r]` from each source; the rest of `y` is left as it was. A count is clamped to
+`numel` and, with `row`, floored to a whole row, so it can never split a row or write past the
+result. It bounds the copy only: the launch grid, the chunk plan of a slot-capped u8 instance
+(`R4D_AG_SLOT_MAX_BYTES`) and every handshake are the uncounted gather's, so a rank whose count is 0
+still meets every rendezvous and moves no byte. Absent, the gather is byte-identical to the
+uncounted one. The counts are read from the caller's own buffer, never a peer's.
 
 **`-ffp-contract=off` is mandatory for any quantised cross-rank op.** Two ranks see the two
 dequantised products in opposite order, and contracting either into an FMA makes them disagree by

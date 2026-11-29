@@ -9,6 +9,7 @@
 #include "plugin/registry.h"
 #include "rad_builder.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -96,7 +97,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "bailinghybrid", "gguf_ftype_25" },
         { "clef", "fp8_e4m3" }, { "embeddinggemma2", "" },
         { "fishomni", "bsgemm-moe" }, { "flint", "" }, { "flux3", "" }, { "flux3distilled", "" },
-        { "deepseek41", "" }, { "gemma3", "" }, { "gemma4", "" },
+        { "deepseek41", "" }, { "ernie55moe", "" }, { "gemma3", "" }, { "gemma4", "" },
         { "gemma4", "compressed-tensors" }, { "gemma4", "exl3" }, { "glm5next", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "inkling2", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
@@ -112,10 +113,21 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "unlimitedocr", "" }, { "wan", "" } };
     std::set<std::pair<std::string, std::string>> got;
     for (const auto& [k, name] : keys) got.insert(k);
-    if (got != want)
+    if (got != want) {
         for (const auto& [k, name] : keys)
             fprintf(stderr, "    %s claims (%s, '%s')\n", name.c_str(), k.first.c_str(),
                     k.second.c_str());
+        /* What each side has that the other does not, so a partial build (some architecture
+         * plugins not made) reads as the missing keys it is. */
+        for (const auto& k : want)
+            if (!got.count(k))
+                fprintf(stderr, "    want has (%s, '%s'), no plugin claims it\n", k.first.c_str(),
+                        k.second.c_str());
+        for (const auto& k : got)
+            if (!want.count(k))
+                fprintf(stderr, "    got has (%s, '%s'), want does not list it\n", k.first.c_str(),
+                        k.second.c_str());
+    }
     CHECK(got == want);
 }
 
@@ -296,6 +308,12 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
 #ifndef RAD_TEST_HAS_LIBR4D
     SKIP("this build makes no libr4d");
 #endif
+    /* ar_twoshot_8rank_exact is behind the `ar8` chain group now (libr4d/r4d_chain_groups.h): with
+     * R4D_CHAIN_GROUPS unset it must NOT chain, or a default run takes the chained entry the group
+     * was added to gate. The set is read once per process (r4d_chain_groups.h), and this is the
+     * binary's first libr4d load, so unsetting it here is the unset case; the `ar8` case is
+     * tests/chain_groups_test.cpp's. */
+    unsetenv("R4D_CHAIN_GROUPS");
     Registry r;
     const int st = r.load_dir(dir_of("kernels"), { "libr4d", "libref" });
     if (!r.plugin("libr4d")) {
@@ -303,13 +321,23 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
         ARTIFACT_MISSING("libr4d under " + dir_of("kernels"));
     }
     int chained = 0;
+    const KernelRow* ar8_twoshot = nullptr;
     for (const KernelRow& k : r.rows()) {
+        if (k.info && std::strcmp(k.info->name, "ar_twoshot_8rank_exact") == 0) ar8_twoshot = &k;
         if (!k.chain) continue;
         ++chained;
         CHECK(k.chain_fenced);
         if (!k.chain_fenced) fprintf(stderr, "    %s chains and answers 1\n", k.info->name);
     }
     CHECK(chained > 0);
+    /* The eight-rank two-shot joins the table at a decode-sized message (ar_chain's 1 MiB gate);
+     * its chained form is the plain body between r4d_chain_wait and r4d_chain_done, so it answers
+     * 2 like the rest -- but only where the `ar8` group is on (and then only with a finite chained
+     * work budget, r4d_chain_groups.h). A row missing here would silently keep the barrier bit on
+     * every decode all-reduce, which is the 8% this packet removes; a row chained with the group
+     * off would take that entry on every default run. */
+    REQUIRE(ar8_twoshot != nullptr);
+    CHECK(!ar8_twoshot->chain);
 }
 
 /* The EXL3 routed-expert libraries (exl3/) load beside the tree's own kernel libraries with no

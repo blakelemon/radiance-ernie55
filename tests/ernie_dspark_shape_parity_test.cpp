@@ -79,4 +79,55 @@ TEST(ernie_hca_dspark_attn_shapes_match_libref) {
     }
 }
 
+/* libr4d's shape callback for ernie_latent_need must refuse a `need` operand the device launcher refuses. The launcher
+ * (libr4d/r4d_ernie_mla.hip) bounds the int band by world * cap > INT32_MAX, and need is world * M * width elements, so a
+ * geometry whose slots row fits the band can still have a need length past it (M 1, width 2^28, world 8 => 2^31). The
+ * callback is called directly on a descriptor: no buffer is allocated, so the INT32_MAX-scale cases cost nothing. Every
+ * case carries exactly ONE invalid parameter -- block_size is REQUIRED, so it is valid (64, a multiple of the world)
+ * unless it is the case's own key. */
+TEST(ernie_latent_need_shape_callback_bounds_the_need_length) {
+    auto call = [](const std::vector<RadParam>& p, int operand) {
+        RadOpdDesc d{};
+        return r4d_shape_ernie_latent_need(p.data(), (int)p.size(), operand, &d);
+    };
+    auto base = [](int64_t M, int64_t width, int64_t world, int64_t bs) {
+        return std::vector<RadParam>{pint("M", M), pint("width", width), pint("world", world), pint("block_size", bs)};
+    };
+    /* the reproducer: M * width = 2^28 fits the int band, but the need length is world * that = 2^31 */
+    CHECK_EQ(call(base(1, 268435456, 8, 64), 1), RAD_E_UNSUPPORTED);
+    /* the largest accepted case: M * width == INT32_MAX / world (2147483647 / 8 = 268435455) */
+    {
+        const std::vector<RadParam> p = base(1, 268435455, 8, 64);
+        RadOpdDesc d{};
+        REQUIRE_EQ(r4d_shape_ernie_latent_need(p.data(), (int)p.size(), 1, &d), RAD_OK);
+        CHECK_EQ(d.rank, 1u);
+        CHECK_EQ(d.shape[0], (int64_t)8 * 268435455);      /* need: world * M * width */
+        RadOpdDesc s{};
+        REQUIRE_EQ(r4d_shape_ernie_latent_need(p.data(), (int)p.size(), 0, &s), RAD_OK);
+        CHECK_EQ(s.rank, 2u);
+        CHECK_EQ(s.shape[0], 1);
+        CHECK_EQ(s.shape[1], 268435455);
+    }
+    /* the same boundary at world 4: 4 * 2^29 = 2^31 refuses, 4 * (2^29 - 1) is the largest accepted */
+    CHECK_EQ(call(base(1, 536870912, 4, 64), 1), RAD_E_UNSUPPORTED);
+    CHECK_EQ(call(base(1, 536870911, 4, 64), 1), RAD_OK);
+    /* one invalid parameter at a time */
+    CHECK_EQ(call(base(1, 4, 8, 0), 1), RAD_E_UNSUPPORTED);    /* block_size 0: the key */
+    CHECK_EQ(call(base(1, 4, 8, 65), 1), RAD_E_UNSUPPORTED);   /* block_size > 64: the key */
+    CHECK_EQ(call(base(1, 4, 3, 3), 1), RAD_E_UNSUPPORTED);    /* world 3, with a block_size (3) valid for it */
+    CHECK_EQ(call(base(0, 4, 8, 64), 1), RAD_E_UNSUPPORTED);   /* M 0 */
+    CHECK_EQ(call(base(1, 0, 8, 64), 1), RAD_E_UNSUPPORTED);   /* width 0 */
+    {
+        std::vector<RadParam> p = base(1, 4, 8, 64);
+        p.push_back(pint("max_ctx", -1));
+        CHECK_EQ(call(p, 1), RAD_E_UNSUPPORTED);
+    }
+    {
+        std::vector<RadParam> p = base(1, 4, 8, 64);
+        p.push_back(pint("max_seqs", -1));
+        CHECK_EQ(call(p, 1), RAD_E_UNSUPPORTED);
+    }
+    CHECK_EQ(call(base(1, 4, 8, 64), 1), RAD_OK);              /* the plain accepted geometry */
+}
+
 RAD_TEST_MAIN()

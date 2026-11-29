@@ -1654,4 +1654,8 @@ void* rad_buf_ptr(RadCtx* c, rad_buf b) {
     return c ? static_cast<rad::Ctx*>(c)->buf_ptr(b) : nullptr;
 }
 
+int rad_lane_of(RadCtx* c) {
+    return c ? static_cast<rad::Ctx*>(c)->lane_of() : 0;
+}
+
 }  /* extern "C" */

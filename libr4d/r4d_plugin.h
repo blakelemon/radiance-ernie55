@@ -535,9 +535,13 @@ int     r4d_rad_hc_write       (const RadArgs*, RadStream);
 /* -- all-reduce (r4d_ar_entry.hip) -- */
 int  r4d_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
 void r4d_rad_ar_fini(void*);
-/* The same three inits with every rank's exchange buffers in pinned host memory, for the host
+/* The all-gather rows' init: the all-reduce's instance and key, announcing that a slot holds the
+ * whole message (r4d_ar_shards.h). */
+int  r4d_rad_ar_gather_init(const RadParam*, int, int rank, int world, void** out);
+/* The same four inits with every rank's exchange buffers in pinned host memory, for the host
  * twins of the collective rows (r4d_rows.cpp); launches and fini are shared. */
 int  r4d_rad_ar_host_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_gather_host_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_host_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_hc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_oneshot_2rank_exact(const RadArgs*, RadStream);
@@ -555,6 +559,7 @@ int  r4d_rad_ar_twoshot_4rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_8rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_3rank_ti8  (const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
+int  r4d_rad_ar_twoshot_8rank_ti8  (const RadArgs*, RadStream);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */
 int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
@@ -965,6 +970,11 @@ int r4d_rad_ernie_mla_sparse_attn  (const RadArgs*, RadStream);
 int r4d_shape_ernie_mla_sparse_attn(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_ernie_mla_latent_store  (const RadArgs*, RadStream);
 int r4d_shape_ernie_mla_latent_store(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_ernie_latent_pack  (const RadArgs*, RadStream);
+int r4d_shape_ernie_latent_pack(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_ernie_latent_need  (const RadArgs*, RadStream);
+int64_t r4d_rad_ernie_latent_need_scratch(const RadArgs*);   /* the two-level bitmap: a page bit per page id, the offsets of each dense page, the owner prefixes */
+int r4d_shape_ernie_latent_need(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_swiglu_clamped(const RadArgs*, RadStream);
 int r4d_rad_swiglu_step(const RadArgs*, RadStream);
 int r4d_rad_dsa_pool(const RadArgs*, RadStream);

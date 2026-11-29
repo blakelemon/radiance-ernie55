@@ -7,6 +7,7 @@
  */
 #include "rad_test.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "plugin/registry.h"
@@ -877,10 +878,17 @@ TEST(an_engine_with_no_card_leaves_a_gpu_librarys_device_rows_out) {
  * the one-shot bound, which is a band edge of the ranged `numel`. Edges are the union over every
  * candidate row, so the eight-rank edge at 8192 also splits the other widths' bands, each half
  * resolving the same row. The band under the one-shot bound must stay resolvable for every row
- * with a DIV on `numel` (two-rank wht6 (64), three- and four-rank ti8 (32, 128)), or a lossy
+ * with a DIV on `numel` (two-rank wht6 (64), three-, four- and eight-rank ti8 (32, 128, 256)), or a lossy
  * serve loses its decode band. Only the real plugin can show
  * resolution above two ranks on a two-card machine. Geometry: Qwen3.8-Flash-Next, 2560 wide,
- * 2048-token chunk. */
+ * 2048-token chunk.
+ *
+ * The eight-rank ti8 row is the one exception to "a lossy row serves every band": the plugin
+ * declares it over the floor up (packet TI8-TWOOP), so the exact op beside it keeps the decode
+ * band. The ti8 op's range is still cut at 524288 by the exact two-shot rows' C_GE(numel, 524289)
+ * -- build_bands takes an edge from every candidate row of the op, not only the rows this geometry
+ * admits -- so it has one band per edge below its bound, every one of them the ti8 kernel. The last
+ * block below pins that declaration. */
 TEST(libr4d_resolves_the_all_reduce_by_message_size) {
     const std::string so = libr4d();
     if (so.empty()) return;
@@ -928,9 +936,9 @@ TEST(libr4d_resolves_the_all_reduce_by_message_size) {
              "8192:ar_oneshot_3rank_exact 524288:ar_oneshot_3rank_exact "
              "41943040:ar_twoshot_3rank_exact ");
 
-    /* At `overlap` 1 (an all-reduce beside compute) the four-rank two-shot band takes the lane
-     * rows, exact and lossy; the one-shot band has no lane row past two ranks. Three and eight ranks
-     * have no lane row and keep the plain two-shot. */
+    /* At `overlap` 1 (an all-reduce beside compute) the four- and eight-rank two-shot bands take the
+     * lane rows, exact and lossy; the one-shot band has no lane row past two ranks. Three ranks have
+     * no lane row and keep the plain two-shot. */
     auto lane = [&](int world, int exact) {
         Geometry g;
         g.set_i("world_size", world);
@@ -946,8 +954,14 @@ TEST(libr4d_resolves_the_all_reduce_by_message_size) {
              "5242880:ar_twoshot_4rank_ti8_lane ");
     CHECK_EQ(band_names(lane(3, 1)), "8192:ar_oneshot_3rank_exact 524288:ar_oneshot_3rank_exact "
              "5242880:ar_twoshot_3rank_exact ");
-    CHECK_EQ(band_names(lane(8, 1)), "8192:ar_oneshot_8rank_exact 524288:ar_twoshot_8rank_exact "
-             "5242880:ar_twoshot_8rank_exact ");
+    /* The eight-rank exact two-shot has a lane row too (r4d_rows.cpp cArTsExact8Lane, the combined
+     * indexer row split's narrow launch), so at overlap 1 its two-shot bands resolve to
+     * ar_twoshot_8rank_exact_lane. The eight-rank ti8 row has no lane twin and keeps its plain row;
+     * overlap 0 resolves the plain exact row, which the bands(8, 1, ...) assertion above pins. */
+    CHECK_EQ(band_names(lane(8, 1)), "8192:ar_oneshot_8rank_exact 524288:ar_twoshot_8rank_exact_lane "
+             "5242880:ar_twoshot_8rank_exact_lane ");
+    CHECK_EQ(band_names(lane(8, 0)), "8192:ar_twoshot_8rank_ti8 524288:ar_twoshot_8rank_ti8 "
+             "5242880:ar_twoshot_8rank_ti8 ");
 
     /* Above the two-shot's bound the one-shot takes the message back. */
     CHECK_EQ(band_names(bands(4, 1, 131072)),
@@ -959,12 +973,104 @@ TEST(libr4d_resolves_the_all_reduce_by_message_size) {
     CHECK_EQ(band_names(bands(4, 1, 128)),
              "8192:ar_oneshot_4rank_exact 327680:ar_oneshot_4rank_exact ");
 
-    /* Eight ranks have no lossy wire: every band is a miss that names the request. */
-    const std::vector<Band> none = bands(8, 0, chunk);
-    CHECK(!none.empty());
-    for (const Band& b : none) {
-        CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
-        CHECK(has(b.miss[RAD_DOMAIN_DEVICE], "exact"));
+    /* Eight ranks have a lossy wire too: ar_twoshot_8rank_ti8 (DIV 256) serves every band it is
+     * offered, so no band is a miss. */
+    const std::vector<Band> ti8_8 = bands(8, 0, chunk);
+    CHECK(!ti8_8.empty());
+    for (const Band& b : ti8_8) {
+        CHECK(b.dom[RAD_DOMAIN_DEVICE]);
+        CHECK_EQ(picked(b.dom[RAD_DOMAIN_DEVICE].row), "ar_twoshot_8rank_ti8");
+        CHECK_EQ(b.dom[RAD_DOMAIN_DEVICE].ranged_div, 256ll);
+    }
+
+    /* The plugin declares the lossy row over the sizes it encodes, not over the whole range: with
+     * RADIANCE_ERNIE55_AR_WIRE=ti8 a site carries TWO all_reduce ops, the exact one unchanged and a
+     * second one whose `numel` runs from the floor through the site's largest message (packet
+     * TI8-TWOOP). The ti8 op's range is cut at 524288 by the exact two-shot rows' C_GE(numel,
+     * 524289): build_bands takes an edge from every candidate row of the op, not only the rows this
+     * geometry admits, so the ti8 op has two bands here and BOTH must resolve to the ti8 kernel --
+     * no band may change kernel family with the message size, and no instance may carry a run-time
+     * size dispatch. The floor here is 16384 elements (the default), already a multiple of 256.
+     *
+     * The exact op beside it (range [width, T*width]) has the 8192 edge as well, so its band upper
+     * bounds are a superset of the ti8 op's. That subset is what the plugin relies on: init() runs
+     * once per band with the band's frozen geometry, and the all-reduce cache keys on that band's
+     * upper bound (r4d_ar_entry.hip, CacheKey), so every ti8 band reuses an instance the exact op
+     * already built and no second, message-sized instance is allocated. */
+    {
+        Geometry g;
+        g.set_i("world_size", 8);
+        g.set_s("dtype", "bf16");
+        g.set_i("exact", 0);
+        g.set_i("min_bytes", 32768);
+        const std::vector<Band> ti8_site =
+            r.build_bands("all_reduce", "numel", 16384, chunk * width, g);
+        REQUIRE_EQ(ti8_site.size(), 2u);
+        for (const Band& b : ti8_site) {
+            CHECK(b.dom[RAD_DOMAIN_DEVICE]);
+            CHECK_EQ(picked(b.dom[RAD_DOMAIN_DEVICE].row), "ar_twoshot_8rank_ti8");
+            CHECK_EQ(b.dom[RAD_DOMAIN_DEVICE].ranged_div, 256ll);
+        }
+        CHECK_EQ(ti8_site[0].hi, 524288);
+        CHECK_EQ(ti8_site[1].hi, chunk * width);
+
+        /* The exact op at the same site, over its own declared range [width, T*width]. */
+        Geometry ex = g;
+        ex.set_i("exact", 1);
+        const std::vector<Band> exact_site =
+            r.build_bands("all_reduce", "numel", width, chunk * width, ex);
+        REQUIRE_EQ(exact_site.size(), 3u);
+        CHECK_EQ(exact_site[0].hi, 8192);
+        CHECK_EQ(exact_site[1].hi, 524288);
+        CHECK_EQ(exact_site[2].hi, chunk * width);
+        for (const Band& b : ti8_site) {
+            const bool shared = std::any_of(exact_site.begin(), exact_site.end(),
+                                            [&](const Band& e) { return e.hi == b.hi; });
+            CHECK(shared);
+        }
+        CHECK_EQ(ti8_site.back().hi, exact_site.back().hi);
+    }
+
+    /* The declaration caps the lossy band at the same bound as the entry point. A capped range
+     * resolves to a band per edge below the cap, the last at the cap; a range wholly above it has
+     * no ti8 row. */
+    {
+        Geometry g;
+        g.set_i("world_size", 8);
+        g.set_s("dtype", "bf16");
+        g.set_i("exact", 0);
+        g.set_i("min_bytes", 32768);
+        constexpr long long cap = 268435456;
+        const std::vector<Band> capped =
+            r.build_bands("all_reduce", "numel", 16384, cap, g);
+        REQUIRE_EQ(capped.size(), 2u);
+        for (const Band& b : capped) {
+            CHECK(b.dom[RAD_DOMAIN_DEVICE]);
+            CHECK_EQ(picked(b.dom[RAD_DOMAIN_DEVICE].row), "ar_twoshot_8rank_ti8");
+        }
+        CHECK_EQ(capped[0].hi, 524288);
+        CHECK_EQ(capped[1].hi, cap);
+        const std::vector<Band> above =
+            r.build_bands("all_reduce", "numel", cap + 1, cap + 256, g);
+        CHECK(above.empty() || !above[0].dom[RAD_DOMAIN_DEVICE]);
+    }
+
+    /* A floor that is not a multiple of 256 still resolves: the band is cut at the row's own
+     * constraints (and at the exact rows' 524288 edge), and the issue path refuses a message inside
+     * it the row does not divide. */
+    {
+        Geometry g;
+        g.set_i("world_size", 8);
+        g.set_s("dtype", "bf16");
+        g.set_i("exact", 0);
+        g.set_i("min_bytes", 32770);
+        const std::vector<Band> odd =
+            r.build_bands("all_reduce", "numel", 16385, chunk * width, g);
+        REQUIRE_EQ(odd.size(), 2u);
+        for (const Band& b : odd)
+            CHECK_EQ(picked(b.dom[RAD_DOMAIN_DEVICE].row), "ar_twoshot_8rank_ti8");
+        CHECK_EQ(odd[0].hi, 524288);
+        CHECK_EQ(odd[1].hi, chunk * width);
     }
 
     /* A row with a DIV on the message carries it, and the issue path refuses a message it does

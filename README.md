@@ -17,152 +17,133 @@ Qwen3-ASR, the 0.8B-3B models) at interactive speed on a desktop CPU, the 27B an
 slowly than a card.
 
 This tree also carries a community plugin for **Baidu ERNIE 5.5 Flash on AMD GPUs**: local,
-multi-GPU inference on eight Radeon AI PRO R9700 cards (RDNA4) with a 1M-token context, measured
-prefill and decode speeds, and the settings used. See
+multi-GPU inference on eight Radeon AI PRO R9700 cards (RDNA4) with a 1M-token context, a
+partitioned latent KV cache (4.7M tokens of KV pool), measured prefill and decode speeds, and the
+settings used. See
 [ERNIE 5.5 Flash on AMD GPUs](#ernie-55-flash-on-amd-gpus-plugin).
 
 To support the development of radiance: [Patreon](https://patreon.com/StillDeadCode).
 
 ## ERNIE 5.5 Flash on AMD GPUs (plugin)
 
-`arch/ernie55` is an architecture plugin for radiance that runs Baidu's ERNIE 5.5 Flash, a
-mixture-of-experts language model, locally on AMD Radeon GPUs through HIP (ROCm). It is an unofficial
-community plugin, not a fork of the engine: it is built and loaded like every other plugin here
-([`docs/PLUGIN.md`](docs/PLUGIN.md)), and the aim is to offer it to upstream radiance when it is
-finished. This branch (`ernie55-port`) is radiance v2.3.0 plus the plugin and the RDNA4 device
-kernels it adds to `libr4d`. The rest of this README is upstream's and unchanged.
+`arch/ernie55` is an architecture plugin for radiance that runs Baidu's ERNIE 5.5 Flash locally on AMD
+Radeon GPUs through HIP (ROCm). ERNIE 5.5 Flash is a mixture-of-experts language model. This is an
+unofficial community plugin, not a fork of the engine. It is built and loaded like every other
+plugin here ([`docs/PLUGIN.md`](docs/PLUGIN.md)), and the aim is to offer it to upstream radiance
+when it is finished. This branch (`ernie55-port`) is radiance v2.3.0 plus the plugin and the RDNA4
+device kernels it adds to `libr4d`. The rest of this README is upstream's and unchanged.
 
-What the plugin covers: multi-GPU inference with tensor parallelism across eight Radeon AI PRO R9700
-cards (RDNA4, `gfx1201`), the model's block-diffusion drafter (DSpark) for speculative decoding, a
-1,048,576-token context, an fp8 latent KV cache, prefix caching for long multi-turn and tool-calling
-agent sessions, and an indexer row split across the tensor-parallel ranks
-(`RADIANCE_ERNIE55_IDX_ROW_SPLIT=1`). It is served through radiance's OpenAI-compatible and
-Anthropic-compatible HTTP APIs like any other model. The port on v2.2.0 is the commit `e11bdb5b` and
-its ancestors.
-Status, layout, conversion, serving configuration and known gaps: [`docs/ERNIE55.md`](docs/ERNIE55.md).
-Model weights are not included.
+What the plugin covers:
+- multi-GPU inference with tensor parallelism across eight Radeon AI PRO R9700 cards (RDNA4, `gfx1201`);
+- the model's block-diffusion drafter (DSpark) for speculative decoding;
+- a 1,048,576-token context with an fp8 latent KV cache;
+- prefix caching for long multi-turn and tool-calling agent sessions;
+- an indexer row split across the ranks;
+- chained kernel launches;
+- **decode context parallelism (DCP) for the latent KV cache.**
 
-Measured on one machine: eight 32 GB `gfx1201` cards, tensor-parallel 8, drafter depth 7 (adaptive),
-8 sequences, prefill batch 2,048, indexer row split on. Medians of 5 runs; read them as indicative.
-The row split is token-identical to the build without it in our comparisons (34 single prompts, 16
-concurrent, and 8 streams at 6K tokens of context each).
+It is served through radiance's OpenAI-compatible and Anthropic-compatible HTTP APIs like any other
+model. For status, layout, conversion, the serving configuration and known gaps, see
+[`docs/ERNIE55.md`](docs/ERNIE55.md). Model weights are not included.
 
-| prefill, one request, nothing cached | 1.6K-token prompt | 8K | 30K |
+### Latent cache partition (DCP)
+
+Without DCP, every card holds a full copy of the MLA latent cache. That cache is 656 bytes per token
+per layer, the largest per-token cost.
+
+With `RADIANCE_ERNIE55_LATENT_PARTITION=1`, each latent row lives on one card only: row `s` lives on
+rank `s % 8`. Each decode step works like this:
+1. Each card builds the de-duplicated list of the rows the sparse attention selected, at most 2,176
+   per query row.
+2. Each card packs the selected rows it owns.
+3. An all-gather moves only the rows each card actually owns into a staging buffer.
+4. Attention reads that buffer.
+
+The staged bytes are exactly the bytes the replicated cache would have supplied, so **output is
+bit-identical to running without the partition**. We compared token ids and log-probabilities on 24
+prompts, and output hashes on every turn of 50K- and 150K-token agent sessions at 1 and 4 concurrent
+streams. A long-context quality suite showed zero KL divergence. The result is 2.8× the KV pool for a
+few percent of prefill and decode.
+
+### Performance
+
+These were measured on one machine:
+- eight 32 GB `gfx1201` cards at tensor-parallel 8;
+- drafter on (depth 7, adaptive), 8 sequences, prefill batch 2,048;
+- indexer row split, chained launches and all-reduce slot sizing on.
+
+The figures are means over 2 launches with DCP off and 3 launches with it on, 2 runs each; read
+them as indicative. The decode figures are system tokens/s over scripted agent sessions with about
+50K tokens of context; one stream varies about ±15% between runs.
+
+| | DCP off | **DCP on** | change |
 |---|---|---|---|
-| tokens/s | 2,758 | 2,585 | 2,428 |
-| tokens/s before the row split (v2.2.0 port) | 2,770 | 2,491 | 2,153 |
+| KV pool (tokens, drafter on) | 1,664,064 | **4,693,312** | 2.8× |
+| full 1,048,576-token contexts that fit | ~1.6 | **~4.5** | |
+| prefill, fresh 50K-token prompt (tokens/s, time to first token) | 2,303 (22.0 s) | 2,269 (22.3 s) | −1.5% |
+| prefill, fresh 150K-token prompt | 1,902 (78.3 s) | 1,872 (79.5 s) | −1.6% |
+| decode, 1 stream (system tokens/s; ms/step) | 90.9; 30.0 | 81.9; 35.3 | −9.9% |
+| decode, 4 streams (system tokens/s; ms/step) | 194.3; 45.7 | 190.8; 49.5 | −1.8% |
+| output | reference | bit-identical | |
 
-| decode, tokens/s | 1 stream | 8 streams (total) |
-|---|---|---|
-| counting (highly predictable text) | 203 | 830-845 |
-| prose | 83 (38% of drafted tokens accepted) | 300 or 330, by launch (see Limits) |
+Earlier measurements on the same machine, before the chained launches and DCP:
 
-| long agent session (8 tools, 140K-155K tokens of context) | |
+| | |
 |---|---|
-| first request, nothing cached (139,863 tokens), v2.2.0 port | 104.5 s to first token |
-| one prompt, nothing cached (148,938 tokens) | 77.8 s to first token (114.4 s without the row split) |
-| later turns, prefix cached | 1.3-3.8 s to first token |
-| decode with reasoning and tool calls | 70-81 tokens/s |
+| prefill, nothing cached: 1.6K / 8K / 30K-token prompt | 2,758 / 2,585 / 2,428 tokens/s |
+| decode, 1 stream: counting text / prose | 203 / 83 tokens/s |
+| decode, 8 streams (total): counting text / prose | 830-845 / 300-330 tokens/s |
+| long agent session, later turns with the prefix cached | 1.3-3.8 s to first token |
 
-| memory per card | |
-|---|---|
-| routed experts, resident | 17.96 GiB |
-| KV pool | 7.62 GiB = 1,472,000 tokens |
-| drafter KV, stored as a window (`RADIANCE_ERNIE55_DSPARK_KV_WINDOW=1`) | 12 MiB (3.09 GiB as a full-context group) |
+### Configuration
+
+The measured configuration is set by these environment variables:
+
+```
+RADIANCE_ERNIE55_IDX_ROW_SPLIT=1  RADIANCE_ERNIE55_CHAIN=1  R4D_CHAIN_GROUPS=small,attn,idx,dspark
+R4D_AR_SLOT_SIZING=shard  R4D_MLA_COOP_MAX=32  R4D_HCA_DECODE_MAX=32  R4D_AR8_FORM=ring
+RADIANCE_ERNIE55_DSPARK_KV_WINDOW=1  RADIANCE_ERNIE55_LATENT_PARTITION=1
+```
+
+It also uses `server: kernels: libavx,libr4d,spechub,libref`, `kv-cache-dtype: fp8`,
+`max-model-len: 1048576`, `max-num-batched-tokens: 2048`, `max-num-seqs: 8`,
+`num-speculative-tokens: 7` and `draft-window: adaptive`.
 
 ### Limits
 
-- Only eight `gfx1201` cards at tensor-parallel 8 have been run. Other card counts, other GPU families
-  and the CPU backend at full model size are untried.
-- Prefill slows with depth: about 1,900 tokens/s averaged over a fresh 150K prompt against about
-  2,760 near zero (1,300 before the row split), so a fresh 150K prompt takes about 78 s to its first
-  token. Later turns reuse the cached prefix.
-- The 2.3 image ships kernel libraries this model does not use; the measured configuration names the
-  ones it loads (`server: kernels: libavx,libr4d,spechub,libref`).
-- The drafter accepts only about 35-50% of its drafted tokens on prose, so prose decodes at well under
-  half the speed of predictable text.
-- Decode at 8 streams varies with the launch, on this build and on the v2.2.0 port alike: the
-  adaptive draft-window controller chooses its depth from step times it measures, and settles
-  differently from one launch to the next. Prose at 8 streams runs at about 330 or about 300 tokens/s
-  depending on the launch (the slower mode drafts more tokens for the same number accepted), and the
-  first 8-stream run after a launch drafts shallower (about 690 tokens/s on predictable text, then
-  830-845). A fixed window (`draft-window: fixed`) is worse: about 255 tokens/s on prose at 8 streams.
-  The drafted/accepted counters are not bit-stable from run to run. Output tokens were identical in
-  our comparisons.
-- Prose decode at 150K tokens of context is about 4% slower than on the v2.2.0 port (66 against 69
-  tokens/s): step time is equal and the controller drafts slightly fewer tokens per step. Not
-  explained beyond that.
-- `data/recipes/ernie55-iqr-v4.recipe` is a plan, not a working conversion: the plugin refuses the
-  encodings it targets.
-- As in other engines that batch prefill, a request that is prefilling delays the other streams
-  (`prefill-interleave` and the batch size set the balance).
+- **Hardware:** only eight `gfx1201` cards at tensor-parallel 8 have been run. Other card counts,
+  other GPU families and the CPU backend at full model size are untried.
+- **Single-stream decode cost of DCP:** about +18% step time (−10% system tokens/s) in the latest
+  measurement. An earlier window measured +9%; the difference is not yet explained. At 4 streams the
+  cost is small (−2%).
+- **DCP prerequisites:** DCP needs a KV block size that is a multiple of the rank count. The indexer
+  keys (792 bytes per token) and the compressed HCA rows are still replicated on every card.
+- **Prefill slows with depth:** about 1,900 tokens/s over a fresh 150K prompt. Later turns reuse the
+  cached prefix.
+- **Drafter acceptance:** the drafter accepts only about 35-50% of its drafted tokens on prose, so
+  prose decodes at well under half the speed of predictable text.
+- **Launch-to-launch variation:** decode varies from launch to launch. The adaptive draft-window
+  controller settles differently each time.
+- **IQR-V4 recipe:** `data/recipes/ernie55-iqr-v4.recipe` is a plan, not a working conversion.
+- **Prefill delays other streams:** as in other engines that batch prefill, a request that is
+  prefilling delays the other streams.
+- **Lossy all-reduce wire rejected:** a lossy, quantised all-reduce wire for prefill
+  (`RADIANCE_ERNIE55_AR_WIRE=ti8`) gained about 8% prefill speed. It changed open-ended long-context
+  output beyond our quality gate, so it is off and not recommended.
 
-### Open items
+### Roadmap
 
-Checked on this commit: long-context retrieval at 30K and 150K tokens (10 of 10 planted facts
-found); teacher-forced perplexity and KL divergence against a bf16-KV reference (perplexity ratio
-0.999654, mean KLD 0.0122, top-1 agreement 95.9%); out-of-tree plugin loading (`oot` tests).
-
-Not yet done:
-
-- fixture coverage for the bf16 paired-GEMM path after the merge onto v2.3.0 (a review finding; the
-  quantised path the measured configuration uses is covered);
-- `RADIANCE_ERNIE55_KV_REPLICATED=1` (host-tier copy kept once) is untried on cards and off by default;
-- the row split and the collective overlap (`RADIANCE_ERNIE55_AR_OVERLAP`) exclude each other; they
-  have not been compared at depth;
-- the n-gram speculator's row-band policy sites were not revisited for v2.3.0 (the measured
-  configuration runs without it);
-- `RADIANCE_ERNIE55_DSPARK_KV_WINDOW` now matches what v2.3.0 does by default and could be dropped;
-- the case where a cached prefix is evicted and then missed, and a positive check that the restored
-  drafter window is read after a prefix hit (the engine logs nothing on restore);
-- a replay audit against the reference implementation.
-
-Test status on the build host (302 tests in the card build): `device_test`, `runtime_test`,
-`shipped_plugins_test` and `avx_check` fail there with and without this port (`runtime_test` fails
-the same two read-ahead cases on unmodified v2.3.0); `quant_test` and `tokenizer_test` can exceed
-their time budgets on a loaded host and pass alone.
-
-### Roadmap (not started unless marked)
-
-Speed:
-
-- Prefill at depth: the indexer's scoring is now split across the ranks (done: 30K +12%, a fresh 150K
-  prompt 32% sooner). Remaining at depth: HCA attention, the tiled top-k and MLA attention.
-- Draft-window controller: a warm start and a launch-independent choice between its two prose modes
-  (about 10% at 8 streams).
-- Collectives are about half of a prefill chunk's time. An overlap of collectives and compute is
-  built (`RADIANCE_ERNIE55_AR_OVERLAP`) but gained only a few percent and costs prose decode, so it is
-  off by default; a profile of where the lanes wait is the next step.
-- Decode floor: about 19 ms a step at short context. Candidates are chained launches (estimated
-  8-15% for one stream), weight prefetch beside the decode collectives (1-4%), and fusing the
-  eight-rank all-reduce into its consumer.
-- Prose acceptance: a per-content adaptive drafter depth (depth 2 wins on prose and loses on
-  predictable text), and two unexamined suspects: the top-32 pruning before the Markov bias, and a
-  confidence-based early stop.
-- Decode without the drafter is about 10% slower on the row-identical bands than before them; the two
-  isolating runs have not been done.
-
-Memory and context:
-
-- Decode context parallelism (DCP) for the latent cache. Today every card holds a full copy of the MLA
-  latent cache, the largest per-token cost (about 3.9 of 5.0 KB per token per card). MLA attention
-  reads at most 2,176 selected rows per query, so each row can live on one card only (row `s` on rank
-  `s % 8`) and be gathered before attention. Designed and costed, not built. Estimates: about 3.4 KB
-  per token per card freed (3.4 GiB per million tokens), taking the pool from about 1.4 full
-  1M-token sessions to about 4-5; cost about +0.4-1.6% prefill at 8K-30K, +9-25% on a whole 1M
-  prompt, and +1-11% decode for one stream at 1M (more if concurrent rows select different history).
-- Integer latent formats (`RADIANCE_ERNIE55_KV_LATENT_FMT=i8gN` and wider) exist and are not yet
-  judged for quality.
-- Routed experts in a four-bit format (the IQR-V4 plan) would free most of a card's memory; it needs
-  plugin support for the encodings and calibration data.
-
-Correctness and tooling:
-
-- A log line or counter when the drafter window is restored after a prefix hit, then the multi-turn
-  check again with that as a positive control.
-- Find which quantiser turns a one-ulp difference into a different token, and the cause of an
-  intermittently slow decoder under mixed load (seen in 2 of 6 runs).
-- Split the port into per-topic patch series against upstream v2.3.0 for possible contribution.
+- **DCP single-stream cost:** profile the per-layer need/pack/gather chain at one stream. Then fuse
+  the six small need kernels, or overlap the gather with the preceding work.
+- **Prefill collectives:** these are about half of a prefill chunk, and the inter-socket link carries
+  about half of the all-reduce bytes. The next step is a two-level, socket-aware all-reduce (reduce
+  within each socket, exchange a quarter across). A raw peer-to-peer bandwidth benchmark in
+  `r4d_selftest` is next, to separate link limits from algorithm limits. Radiance has no pipeline
+  parallelism, so a 4×2 tensor/pipeline layout would be engine work.
+- **More KV:** partition the indexer keys as well (est. +80% tokens).
+- **Draft controller:** a warm start and a launch-independent choice between its prose modes.
+- **Integer latent formats** (`RADIANCE_ERNIE55_KV_LATENT_FMT=i8gN`) are not yet judged for quality.
+- **Upstream contribution:** split the port into per-topic patch series against upstream v2.3.0.
 
 ## Models
 

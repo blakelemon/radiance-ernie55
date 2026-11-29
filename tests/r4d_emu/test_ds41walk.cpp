@@ -442,6 +442,90 @@ int main(int argc, char** argv) {
         std::printf("%-58s refused: %s (rc %d)\n", "an 8-byte key row (row 2 f32)", old != RAD_OK ? "yes" : "NO", old);
         if (old == RAD_OK) ++g_fails;
     }
+    /* ---- S2C3: libr4d admits all_gather with dtype "u8" (the latent partition's byte gather) */
+    {
+        /* the dtype code: u8 is 3 (a byte copy); the reduce codes are unchanged, i8 still unknown */
+        int dbad = 0;
+        struct { const char* s; int want; } dc[] = {
+            { "bf16", 0 }, { "fp16", 1 }, { "f16", 1 }, { "fp32", 2 }, { "f32", 2 },
+            { "u8", 3 }, { "i8", -1 }, { nullptr, 0 },
+        };
+        for (int i = 0; dc[i].s; ++i)
+            if (r4d_ar_dtype_code(dc[i].s) != dc[i].want) ++dbad;
+        if (r4d_ar_esize(0) != 2 || r4d_ar_esize(1) != 2 || r4d_ar_esize(2) != 4 || r4d_ar_esize(3) != 1)
+            ++dbad;
+        ++g_cases;
+        std::printf("%-58s u8 -> 3, esize 1; reduce codes unchanged: %s\n",
+                    "r4d_ar_dtype_code / r4d_ar_esize", dbad ? "NO" : "yes");
+        if (dbad) ++g_fails;
+        /* the byte gather the latent partition issues: x [cap, R] u8, y [W*cap*R] u8, esize 1, R = 656 */
+        int calls = 0, refused = 0;
+        std::string first;
+        for (int W : { 2, 4, 8 })
+            for (int64_t cap : { 64, 128, 1024 }) {
+                const int64_t R = 656, n = cap * R;
+                void* xp = std::aligned_alloc(256, (size_t)((n + 255) / 256 * 256));
+                void* yp = std::aligned_alloc(256, (size_t)((W * n + 255) / 256 * 256));
+                RadTensor x = mat(xp, RAD_U8, cap, R, R), y = vec(yp, RAD_U8, W * n);
+                long long dp = -1, sp = -1;
+                const int rc = r4d_ar_gather_admit(&x, &y, W, n, 1, 0, &dp, &sp);
+                ++calls;
+                if (rc != RAD_OK || dp != 0 || sp != 0) {
+                    if (!refused++)
+                        first = "world " + std::to_string(W) + " cap " + std::to_string(cap) +
+                                ": rc " + std::to_string(rc);
+                }
+                std::free(xp);
+                std::free(yp);
+            }
+        ++g_cases;
+        std::printf("%-58s %d issues (world 2/4/8, cap 64/128/1024, R 656): %s%s\n",
+                    "u8 all_gather admitted (esize 1)", calls, refused ? "REFUSED " : "all admitted",
+                    refused ? first.c_str() : "");
+        if (refused) ++g_fails;
+        /* a short message that is still whole 16-byte words: R 100, cap 64 = 6400 bytes */
+        {
+            const int64_t n = 64 * 100;
+            void* xp = std::aligned_alloc(256, (size_t)((n + 255) / 256 * 256));
+            void* yp = std::aligned_alloc(256, (size_t)((2 * n + 255) / 256 * 256));
+            RadTensor x = mat(xp, RAD_U8, 64, 100, 100), y = vec(yp, RAD_U8, 2 * n);
+            const int rc = r4d_ar_gather_admit(&x, &y, 2, n, 1, 0, nullptr, nullptr);
+            std::free(xp);
+            std::free(yp);
+            ++g_cases;
+            std::printf("%-58s admitted: %s (rc %d)\n", "u8 gather, R 100 cap 64 (6400 B)",
+                        rc == RAD_OK ? "yes" : "NO", rc);
+            if (rc != RAD_OK) ++g_fails;
+        }
+        /* a message that is not a whole number of 16-byte words: 100 * 3 = 300 bytes */
+        {
+            const int64_t n = 300;
+            void* xp = std::aligned_alloc(256, 512);
+            void* yp = std::aligned_alloc(256, 1024);
+            RadTensor x = vec(xp, RAD_U8, n), y = vec(yp, RAD_U8, 2 * n);
+            const int rc = r4d_ar_gather_admit(&x, &y, 2, n, 1, 0, nullptr, nullptr);
+            std::free(xp);
+            std::free(yp);
+            ++g_cases;
+            std::printf("%-58s refused (E_ALIGN): %s (rc %d)\n", "u8 gather, 300-byte message",
+                        rc == RAD_E_ALIGN ? "yes" : "NO", rc);
+            if (rc != RAD_E_ALIGN) ++g_fails;
+        }
+        /* y is not [world * n] */
+        {
+            const int64_t n = 64 * 656;
+            void* xp = std::aligned_alloc(256, (size_t)((n + 255) / 256 * 256));
+            void* yp = std::aligned_alloc(256, (size_t)((n + 255) / 256 * 256));
+            RadTensor x = mat(xp, RAD_U8, 64, 656, 656), y = vec(yp, RAD_U8, n);  /* n, not 2n */
+            const int rc = r4d_ar_gather_admit(&x, &y, 2, n, 1, 0, nullptr, nullptr);
+            std::free(xp);
+            std::free(yp);
+            ++g_cases;
+            std::printf("%-58s refused (E_SHAPE): %s (rc %d)\n", "u8 gather, y numel != world*n",
+                        rc == RAD_E_SHAPE ? "yes" : "NO", rc);
+            if (rc != RAD_E_SHAPE) ++g_fails;
+        }
+    }
     std::printf("ds41 walk: %d case(s), %d failure(s)\n", g_cases, g_fails);
     return g_fails ? 1 : 0;
 }

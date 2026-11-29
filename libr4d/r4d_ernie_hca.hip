@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include "r4d_ernie_common.h"
 #include "r4d_ernie_verdict.h"
+#include "r4d_chain.h"
 #include "r4d_plugin.h"
 
 namespace r4d_ernie_hca {
@@ -146,7 +147,7 @@ __device__ __forceinline__ int dd_last(const int* tab, int shift, int key) {
 
 /* Rows are applied in order per column (one thread owns a column of every row), so a repeated slot keeps the last row, as libref does. A row libref refuses (a slot
  * outside [-1, pool), a negative position of a live row) is not stored; the thread of column 0 raises it. */
-__global__ void ernie_hca_state_write_seq_kernel(HcaStateWriteArgs A) {
+__device__ __forceinline__ void hca_state_write_seq_body(HcaStateWriteArgs A) {
     const int c = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (c >= A.W) return;
     for (int m = 0; m < A.M; ++m) {
@@ -165,9 +166,22 @@ __global__ void ernie_hca_state_write_seq_kernel(HcaStateWriteArgs A) {
     }
 }
 
+/* The bodies of the state write's two forms, __device__ functions because each returns early (a column
+ * past W, a refused row); every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the
+ * chained entries bracket the call rather than the body bracketing itself. The plain entries are the
+ * code this file has always emitted. */
+__global__ void ernie_hca_state_write_seq_kernel(HcaStateWriteArgs A) {
+    hca_state_write_seq_body(A);
+}
+__global__ void r4dchain_ernie_hca_state_write_seq(HcaStateWriteArgs A) {
+    r4d_chain_wait();
+    hca_state_write_seq_body(A);
+    r4d_chain_done();
+}
+
 /* One block per (column chunk, row): the blocks of a grid run in no promised order, so a repeated slot would keep whichever row ran last. The block of row m
  * stores only if no later row has the same slot (the block scans the rows after it): libref's last-row-wins, whatever the order of the blocks. */
-__global__ void ernie_hca_state_write_par_kernel(HcaStateWriteArgs A) {
+__device__ __forceinline__ void hca_state_write_par_body(HcaStateWriteArgs A) {
     __shared__ int sh_dup;
     const int tid = (int)threadIdx.x;
     const int c = (int)(blockIdx.x * blockDim.x) + tid;
@@ -197,6 +211,15 @@ __global__ void ernie_hca_state_write_par_kernel(HcaStateWriteArgs A) {
     float* row = A.st + (long long)s * A.stp;
     row[(long long)c * A.sts] = k;
     row[(long long)(A.W + c) * A.sts] = x + b;
+}
+
+__global__ void ernie_hca_state_write_par_kernel(HcaStateWriteArgs A) {
+    hca_state_write_par_body(A);
+}
+__global__ void r4dchain_ernie_hca_state_write_par(HcaStateWriteArgs A) {
+    r4d_chain_wait();
+    hca_state_write_par_body(A);
+    r4d_chain_done();
 }
 
 __global__ void ernie_hca_state_last_mark_kernel(HcaStateWriteArgs A) {
@@ -237,7 +260,10 @@ __device__ __forceinline__ int hca_gather_row_bad(const HcaGatherArgs& A, int m)
     return 0;
 }
 
-__global__ void ernie_hca_gather_slots_kernel(HcaGatherArgs A) {
+/* The body, a __device__ function because it returns early (an index past the table, a refused row);
+ * every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry brackets
+ * the call rather than the body bracketing itself. */
+__device__ __forceinline__ void hca_gather_slots_body(HcaGatherArgs A) {
     const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     const int total = A.M * A.Wn;
     if (idx >= total) return;
@@ -277,6 +303,15 @@ __global__ void ernie_hca_gather_slots_kernel(HcaGatherArgs A) {
         }
     }
     A.out[(long long)m * A.outp + (long long)w * A.outs] = val;
+}
+
+__global__ void ernie_hca_gather_slots_kernel(HcaGatherArgs A) {
+    hca_gather_slots_body(A);
+}
+__global__ void r4dchain_ernie_hca_gather_slots(HcaGatherArgs A) {
+    r4d_chain_wait();
+    hca_gather_slots_body(A);
+    r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ ernie_hca_compress */
@@ -447,7 +482,11 @@ __device__ void hca_compress_one_row(const HcaCompressArgs& A, int m, float* sh_
     __syncthreads();
 }
 
-__global__ void ernie_hca_compress_seq_kernel(HcaCompressArgs A) {
+/* The bodies of the compress forms, __device__ functions because a row returns early (hca_compress_one_row);
+ * every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entries bracket
+ * the call rather than the body bracketing itself. The plain entries are the code this file has
+ * always emitted. */
+__device__ __forceinline__ void hca_compress_seq_body(HcaCompressArgs A) {
     __shared__ float sh_y[4096];
     __shared__ float smem[8];
     __shared__ int sh_flag[2];
@@ -463,12 +502,29 @@ __global__ void ernie_hca_compress_last_mark_kernel(HcaCompressArgs A) {
     if (p >= 0 && (p + 1) % A.ratio == 0) dd_mark(A.dd, A.ddshift, o, m);   /* every completing row competes, as the scan it replaces (a later row that is itself refused still takes its place: the launch is refused) */
 }
 
-__global__ void ernie_hca_compress_par_kernel(HcaCompressArgs A) {
+__device__ __forceinline__ void hca_compress_par_body(HcaCompressArgs A) {
     __shared__ float sh_y[4096];
     __shared__ float smem[8];
     __shared__ int sh_flag[2];
     const int m = (int)blockIdx.x;
     if (m < A.M) hca_compress_one_row(A, m, sh_y, smem, sh_flag, true);
+}
+
+__global__ void ernie_hca_compress_seq_kernel(HcaCompressArgs A) {
+    hca_compress_seq_body(A);
+}
+__global__ void r4dchain_ernie_hca_compress_seq(HcaCompressArgs A) {
+    r4d_chain_wait();
+    hca_compress_seq_body(A);
+    r4d_chain_done();
+}
+__global__ void ernie_hca_compress_par_kernel(HcaCompressArgs A) {
+    hca_compress_par_body(A);
+}
+__global__ void r4dchain_ernie_hca_compress_par(HcaCompressArgs A) {
+    r4d_chain_wait();
+    hca_compress_par_body(A);
+    r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ ernie_hca_union_attn */
@@ -512,9 +568,19 @@ __device__ __forceinline__ bool union_refused_wave(const HcaUnionArgs& A) {
 }
 
 /* The first step of a gated launch, one thread: the call site's gate word becomes "open, nothing refused". Every launch (every replay) starts here, so a refusal
- * of one launch is never seen by the next. */
-__global__ void ernie_hca_gate_open_kernel(HcaUnionArgs A) {
+ * of one launch is never seen by the next. The body of either form: the chained entry brackets the
+ * call, so the block adds exactly once whichever form ran. */
+__device__ __forceinline__ void hca_gate_open_body(HcaUnionArgs A) {
     if (threadIdx.x == 0) r4d_verdict::gate_open(A.vc.gate);
+}
+
+__global__ void ernie_hca_gate_open_kernel(HcaUnionArgs A) {
+    hca_gate_open_body(A);
+}
+__global__ void r4dchain_ernie_hca_gate_open(HcaUnionArgs A) {
+    r4d_chain_wait();
+    hca_gate_open_body(A);
+    r4d_chain_done();
 }
 
 __device__ __forceinline__ bool hca_table_ok(const int32_t* tab, long long t0, long long t1, long long r, long long blk, long long width, long long pages) {
@@ -527,7 +593,11 @@ __device__ __forceinline__ bool hca_table_ok(const int32_t* tab, long long t0, l
  * origin that is negative, not a multiple of the window block or past the oldest window token, a sink that is NaN or +inf, and every table entry the row reads --
  * the compressed groups' blocks and the window's blocks -- below -1, at or past the pool, or past the table width (-1 is skipped). A violating block sets its bits in
  * the gate word of the call site and raises an event; the attention blocks of the launch read the word first. Bits as at the HCA log: 32, 64, 128. */
-__global__ __launch_bounds__(256) void ernie_hca_union_validate_kernel(HcaUnionArgs A) {
+/* The body of either form, a __device__ function because the chained entry has to bracket the call:
+ * no thread returns before the barrier below (the only early exit is the block's own `m < A.M` at
+ * the top, which every thread of the block takes together) and every block reaches r4d_chain_done
+ * exactly once (r4d_chain.h). */
+__device__ __forceinline__ void hca_union_validate_body(HcaUnionArgs A) {
     __shared__ int sh_bits[256];
     const int tid = (int)threadIdx.x, m = (int)blockIdx.x;
     int bits = 0;
@@ -573,6 +643,18 @@ __global__ __launch_bounds__(256) void ernie_hca_union_validate_kernel(HcaUnionA
         if (m == 0 && r4d_verdict::inject_now(A.vc.inject, A.vc.gate)) all |= (int)r4d_verdict::kInjected;
         if (all) { r4d_verdict::gate_add(A.vc.gate, (unsigned)all); R4D_HCA_RAISE(all); }
     }
+}
+
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode heights:
+ * the wait in front of the body and the add behind it. The validator is one of the op's launches, so
+ * it carries a record too (the row ernie_hca_union_attn_origin_bf16 is in kChained on that). */
+__global__ __launch_bounds__(256) void ernie_hca_union_validate_kernel(HcaUnionArgs A) {
+    hca_union_validate_body(A);
+}
+__global__ __launch_bounds__(256) void r4dchain_ernie_hca_union_validate(HcaUnionArgs A) {
+    r4d_chain_wait();
+    hca_union_validate_body(A);
+    r4d_chain_done();
 }
 /* Rows a pipeline stage of the batched compressed pass holds: 8 VGPRs a row and stage, two stages live. Sized so neither kernel spills (gfx1201: decode kernel 244 VGPRs at 6,
  * wide kernel 148 at 4, 192 with 5 spilled at 6); only 64 waves run a decode step, so occupancy is not what the registers cost. */
@@ -814,9 +896,12 @@ __device__ __forceinline__ void hca512_load_q(const HcaUnionArgs& A, int m, int 
 
 /* Wide kernel (any row count; the shipped rule above R4D_HCA_DECODE_MAX rows):
  *   - 32 lanes x 16 elements/lane = 512 dims in VGPRs, 0 bytes LDS, 0 barriers, uint4 16B coalesced loads
- *   - 4 or 8 waves/block (4 or 8 query heads sharing the single KV head in L1 cache), the 8 partitions one after the other in the wave */
+ *   - 4 or 8 waves/block (4 or 8 query heads sharing the single KV head in L1 cache), the 8 partitions one after the other in the wave
+ * The body of either form: the early returns (a wave past the row's heads, a refused launch, a row
+ * whose window range is empty) are all wave-uniform and there is no barrier in the body, so no wave
+ * can return between a barrier and the completion; the chained entry brackets the call. */
 template <bool Vec>
-__global__ void ernie_hca_union_attn_d512_kernel(HcaUnionArgs A) {
+__device__ __forceinline__ void hca_union_d512_body(HcaUnionArgs A) {
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31, wave = tid >> 5, nwaves = (int)blockDim.x >> 5;
     const int h = (int)blockIdx.x * nwaves + wave;
@@ -844,11 +929,31 @@ __global__ void ernie_hca_union_attn_d512_kernel(HcaUnionArgs A) {
     hca512_store<Vec>(A, m, h, c0, c1, D, Acc);
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h) the launcher picks at decode heights. */
+template <bool Vec>
+__global__ void ernie_hca_union_attn_d512_kernel(HcaUnionArgs A) {
+    hca_union_d512_body<Vec>(A);
+}
+template <bool Vec>
+__global__ void r4dchain_ernie_hca_union_attn_d512(HcaUnionArgs A) {
+    r4d_chain_wait();
+    hca_union_d512_body<Vec>(A);
+    r4d_chain_done();
+}
+
 /* Cooperative 8-wave/head split-KV decode kernel (the shipped rule up to R4D_HCA_DECODE_MAX = 4 rows) for D == 512:
  *   - Launch dim3(H, M) blocks x 256 threads (8 waves/head -> 64 waves at M=1, H=8)
- *   - Wave w runs partition w; single-barrier LDS hand-over (sh_mx[8], sh_den[8], sh_acc[8][512] = 16.06 KiB), wave 0 folds 0..7 in order */
+ *   - Wave w runs partition w; single-barrier LDS hand-over (sh_mx[8], sh_den[8], sh_acc[8][512] = 16.06 KiB), wave 0 folds 0..7 in order
+ * The body of either form. Its three early returns (a block past the grid's heads or rows, a refused
+ * launch, a row whose window range is empty) depend on blockIdx and on the gate word only, so every
+ * thread of a block takes the same one; the single __syncthreads below is therefore reached by every
+ * thread that reaches it at all, and no thread can return between the barrier and the completion.
+ * The body is register-heavy (244 VGPRs at R4D_HCA_PIPE_ROWS_DECODE 6, r4d_chain.h's note): every
+ * operand it reads -- q, the window and compressed rows, the page tables, the sink, the gate word --
+ * is read after the wait, and the wait ends in r4d_chain_acquire, which empties the scalar data cache
+ * the kernel arguments and the sink come through. */
 template <bool Vec>
-__global__ __launch_bounds__(256) void ernie_hca_union_attn_d512_decode_kernel(HcaUnionArgs A) {
+__device__ __forceinline__ void hca_union_d512_decode_body(HcaUnionArgs A) {
     __shared__ float sh_mx[8];
     __shared__ float sh_den[8];
     __shared__ float sh_acc[8][512];
@@ -897,8 +1002,24 @@ __global__ __launch_bounds__(256) void ernie_hca_union_attn_d512_decode_kernel(H
     }
 }
 
-/* Fast path for D == 128: 128 threads, 1 element/thread in registers, online softmax. */
-__global__ void ernie_hca_union_attn_d128_kernel(HcaUnionArgs A) {
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h): production (R4D_HCA_DECODE_MAX 32)
+ * resolves every decode step of up to 32 rows to this one, so it is the entry the row's chain record
+ * rides on. */
+template <bool Vec>
+__global__ __launch_bounds__(256) void ernie_hca_union_attn_d512_decode_kernel(HcaUnionArgs A) {
+    hca_union_d512_decode_body<Vec>(A);
+}
+template <bool Vec>
+__global__ __launch_bounds__(256) void r4dchain_ernie_hca_union_attn_d512_decode(HcaUnionArgs A) {
+    r4d_chain_wait();
+    hca_union_d512_decode_body<Vec>(A);
+    r4d_chain_done();
+}
+
+/* Fast path for D == 128: 128 threads, 1 element/thread in registers, online softmax.
+ * The body of either form: the early returns are block-uniform (blockIdx, the gate word, the row's
+ * window range) and the only barrier is inside block_sum, which every thread of a live block reaches. */
+__device__ __forceinline__ void hca_union_d128_body(HcaUnionArgs A) {
     __shared__ float smem[4];
     const int h = (int)blockIdx.x, m = (int)blockIdx.y, tid = (int)threadIdx.x;
     if (h >= A.H || m >= A.M) return;
@@ -952,8 +1073,22 @@ __global__ void ernie_hca_union_attn_d128_kernel(HcaUnionArgs A) {
     A.out[(long long)m * A.outp + (long long)(h * 128 + tid) * A.outs] = f2bf(res);
 }
 
-/* General path for arbitrary D <= 4096: uses LDS for q and acc. */
-__global__ void ernie_hca_union_attn_gen_kernel(HcaUnionArgs A) {
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h). */
+__global__ void ernie_hca_union_attn_d128_kernel(HcaUnionArgs A) {
+    hca_union_d128_body(A);
+}
+__global__ void r4dchain_ernie_hca_union_attn_d128(HcaUnionArgs A) {
+    r4d_chain_wait();
+    hca_union_d128_body(A);
+    r4d_chain_done();
+}
+
+/* General path for arbitrary D <= 4096: uses LDS for q and acc.
+ * The body of either form: the early returns are block-uniform (blockIdx, the gate word, the row's
+ * window range), and the barrier after the q/acc preload is reached by every thread of a live block
+ * (the `continue`s inside the key loop are block-uniform: the slot and the page depend on m and j
+ * only). */
+__device__ __forceinline__ void hca_union_gen_body(HcaUnionArgs A) {
     __shared__ float smem[8];
     __shared__ float q_sh[4096];
     __shared__ float acc_sh[4096];
@@ -1020,6 +1155,16 @@ __global__ void ernie_hca_union_attn_gen_kernel(HcaUnionArgs A) {
     }
 }
 
+/* The plain entry, and the chained one (r4dchain*, r4d_chain.h). */
+__global__ void ernie_hca_union_attn_gen_kernel(HcaUnionArgs A) {
+    hca_union_gen_body(A);
+}
+__global__ void r4dchain_ernie_hca_union_attn_gen(HcaUnionArgs A) {
+    r4d_chain_wait();
+    hca_union_gen_body(A);
+    r4d_chain_done();
+}
+
 /* ------------------------------------------------------------------ ernie_hca_wo_a */
 struct HcaWoAArgs {
     const uint16_t *o, *w;
@@ -1036,7 +1181,7 @@ static_assert(sizeof(HcaWoAArgs) <= 512, "HcaWoAArgs exceeds AQL kernarg limit")
  * Only the hg * R inverse-rotated tail dims are staged in LDS (512 BF16 = 1 KiB for ERNIE);
  * nope dims are read directly from o with coalesced 128-bit uint4 loads! */
 template <bool Vec>
-__global__ __launch_bounds__(256) void ernie_hca_wo_a_decode_kernel(HcaWoAArgs A) {
+__device__ __forceinline__ void hca_wo_a_decode_body(HcaWoAArgs A) {
     __shared__ __align__(16) uint16_t tail_sh[4096];
     __shared__ float cs_sh[256];
     __shared__ float sn_sh[256];
@@ -1113,6 +1258,20 @@ __global__ __launch_bounds__(256) void ernie_hca_wo_a_decode_kernel(HcaWoAArgs A
         A.out[(long long)m * A.outp + (long long)(g * A.K + j)] = f2bf(sum);
 }
 
+/* The body of the decode form and its two entries: a __device__ function because it returns early (a
+ * group or row past the shape, a negative position); every block has to reach r4d_chain_done exactly
+ * once (r4d_chain.h), so the chained entry brackets the call rather than the body bracketing itself. */
+template <bool Vec>
+__global__ __launch_bounds__(256) void ernie_hca_wo_a_decode_kernel(HcaWoAArgs A) {
+    hca_wo_a_decode_body<Vec>(A);
+}
+template <bool Vec>
+__global__ __launch_bounds__(256) void r4dchain_ernie_hca_wo_a_decode(HcaWoAArgs A) {
+    r4d_chain_wait();
+    hca_wo_a_decode_body<Vec>(A);
+    r4d_chain_done();
+}
+
 /* Fast prefill LDS-tiled WMMA kernel (M > 16, D % 32 == 0, R % 32 == 0, R <= 64):
  *   - 8 waves (256 threads), BM = 64 tokens x BN = 128 output channels, BK = 32 (2 WMMA k-steps)
  *   - 100% coalesced global -> register -> LDS loads (1 uint4/thread for A_sh, 2 uint4/thread for B_sh)
@@ -1157,7 +1316,7 @@ constexpr int kWoASmallWaves = 8;
  * and rounded to bf16 with the tiled kernel's expression (cos / sin of the double angle, as float). Wave 0 adds the partials in chunk
  * order, so a token's outputs are the tiled kernel's bits whatever the row count. */
 template <bool Vec>
-__global__ __launch_bounds__(kWoASmallWaves * 32) void ernie_hca_wo_a_wmma_small_kernel(HcaWoAArgs A) {
+__device__ __forceinline__ void hca_wo_a_wmma_small_body(HcaWoAArgs A) {
     __shared__ hca_v8f part[kWoASmallWaves][32];
     __shared__ float cs_sh[16][32];
     __shared__ float sn_sh[16][32];
@@ -1238,7 +1397,18 @@ __global__ __launch_bounds__(kWoASmallWaves * 32) void ernie_hca_wo_a_wmma_small
 }
 
 template <bool Vec>
-__global__ __launch_bounds__(256) void ernie_hca_wo_a_wmma_tiled_kernel(HcaWoAArgs A) {
+__global__ __launch_bounds__(kWoASmallWaves * 32) void ernie_hca_wo_a_wmma_small_kernel(HcaWoAArgs A) {
+    hca_wo_a_wmma_small_body<Vec>(A);
+}
+template <bool Vec>
+__global__ __launch_bounds__(kWoASmallWaves * 32) void r4dchain_ernie_hca_wo_a_wmma_small(HcaWoAArgs A) {
+    r4d_chain_wait();
+    hca_wo_a_wmma_small_body<Vec>(A);
+    r4d_chain_done();
+}
+
+template <bool Vec>
+__device__ __forceinline__ void hca_wo_a_wmma_tiled_body(HcaWoAArgs A) {
     static constexpr int BM = 64;
     static constexpr int BN = 128;
     static constexpr int BK = 32;
@@ -1402,10 +1572,21 @@ __global__ __launch_bounds__(256) void ernie_hca_wo_a_wmma_tiled_kernel(HcaWoAAr
         }
     }
 }
+
+template <bool Vec>
+__global__ __launch_bounds__(256) void ernie_hca_wo_a_wmma_tiled_kernel(HcaWoAArgs A) {
+    hca_wo_a_wmma_tiled_body<Vec>(A);
+}
+template <bool Vec>
+__global__ __launch_bounds__(256) void r4dchain_ernie_hca_wo_a_wmma_tiled(HcaWoAArgs A) {
+    r4d_chain_wait();
+    hca_wo_a_wmma_tiled_body<Vec>(A);
+    r4d_chain_done();
+}
 #endif /* defined(__clang__) || defined(__HIP_DEVICE_COMPILE__) */
 
 /* General fallback kernel for non-contiguous / arbitrary D, R, K shapes. */
-__global__ void ernie_hca_wo_a_kernel(HcaWoAArgs A) {
+__device__ __forceinline__ void hca_wo_a_body(HcaWoAArgs A) {
     /* One block of 128 threads (4 waves) per (m, g). Caches rotated bf16 input in LDS (up to per=8192 -> 16 KiB). */
     __shared__ uint16_t rot_sh[8192];
     const int g = (int)blockIdx.x, m = (int)blockIdx.y, tid = (int)threadIdx.x;
@@ -1444,6 +1625,15 @@ __global__ void ernie_hca_wo_a_kernel(HcaWoAArgs A) {
         if (lane == 0)
             A.out[(long long)m * A.outp + (long long)(g * A.K + j) * A.outs] = f2bf(sum);
     }
+}
+
+__global__ void ernie_hca_wo_a_kernel(HcaWoAArgs A) {
+    hca_wo_a_body(A);
+}
+__global__ void r4dchain_ernie_hca_wo_a(HcaWoAArgs A) {
+    r4d_chain_wait();
+    hca_wo_a_body(A);
+    r4d_chain_done();
 }
 
 /* The launch's last-writer table: the op's scratch (RadArgs.scratch, sized by the scratch hook below for the band's upper bound of M). False if the caller gave none or too little: the
@@ -1513,8 +1703,16 @@ int r4d_rad_ernie_hca_state_write(const RadArgs* a, RadStream stream) {
     P.apep = ape.stride[0]; P.apes = ape.stride[1]; P.ps = pos.stride[0]; P.sls = slot.stride[0];
     P.stp = st.stride[0]; P.sts = st.stride[1];
     P.M = (int)kv.shape[0]; P.W = (int)W; P.ratio = (int)ratio; P.S = (int)st.shape[0];
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_hca_state_write_f32 is in
+     * kChained (r4d_rows.cpp). The dedupe prelude (a clear and a mark over the last-writer table)
+     * runs only above kDedupeRows rows, far past kR4dChainMaxRows, so it stays plain: the op is one
+     * launch at every height that chains. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::FLAT);
     if (P.M == 1 || has_dup_slot) {
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_state_write_seq_kernel), dim3((unsigned)((W + 255) / 256)), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_state_write_seq), dim3((unsigned)((W + 255) / 256)), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_state_write_seq_kernel), dim3((unsigned)((W + 255) / 256)), dim3(256), (hipStream_t)stream, P);
     } else {
         if (P.M > kDedupeRows && dedupe_setup(a, P.M, &P.dd, &P.ddshift)) {
             R4D_ARGS(HcaDedupeArgs, D);
@@ -1523,7 +1721,10 @@ int r4d_rad_ernie_hca_state_write(const RadArgs* a, RadStream stream) {
             R4D_KLAUNCH(R4D_KNAME(ernie_hca_state_last_mark_kernel), dim3((unsigned)((P.M + 255) / 256)), dim3(256), (hipStream_t)stream, P);
             r4d_verdict::stats().dedupe_launches.fetch_add(2, std::memory_order_relaxed);
         }
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_state_write_par_kernel), dim3((unsigned)((W + 255) / 256), (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_state_write_par), dim3((unsigned)((W + 255) / 256), (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_state_write_par_kernel), dim3((unsigned)((W + 255) / 256), (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1575,7 +1776,13 @@ static int launch_hca_gather_slots(const RadArgs* a, RadStream stream, bool with
     P.M = (int)pos.shape[0]; P.S = (int)bt.shape[0]; P.B = (int)bt.shape[1];
     P.ratio = (int)ratio; P.bs = (int)bs; P.Wn = (int)Wn;
     const long long total = (long long)P.M * Wn;
-    R4D_KLAUNCH(R4D_KNAME(ernie_hca_gather_slots_kernel), dim3((unsigned)((total + 255) / 256)), dim3(256), (hipStream_t)stream, P);
+    /* The chained form at decode heights (r4d_chain.h): the row ernie_hca_gather_slots_origin_i32 is
+     * in kChained (r4d_rows.cpp). Above the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::FLAT);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_gather_slots), dim3((unsigned)((total + 255) / 256)), dim3(256), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_hca_gather_slots_kernel), dim3((unsigned)((total + 255) / 256)), dim3(256), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -1677,8 +1884,16 @@ int r4d_rad_ernie_hca_compress(const RadArgs* a, RadStream stream) {
 #ifdef R4D_SYNC_LAUNCH
     const unsigned ev0 = P.vc.log ? P.vc.log->cnt : 0u;   /* the emulator: the launch completes before it returns */
 #endif
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_hca_compress_bf16 is in
+     * kChained (r4d_rows.cpp). The dedupe prelude (a clear and a mark over the last-writer table)
+     * runs only above kDedupeRows rows, far past kR4dChainMaxRows, so it stays plain: the op is one
+     * launch at every height that chains. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::FLAT);
     if (P.M == 1 || has_dup_slot) {
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_compress_seq_kernel), dim3(1), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_compress_seq), dim3(1), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_compress_seq_kernel), dim3(1), dim3(256), (hipStream_t)stream, P);
     } else {
         if (P.M > kDedupeRows && dedupe_setup(a, P.M, &P.dd, &P.ddshift)) {
             R4D_ARGS(HcaDedupeArgs, D);
@@ -1687,7 +1902,10 @@ int r4d_rad_ernie_hca_compress(const RadArgs* a, RadStream stream) {
             R4D_KLAUNCH(R4D_KNAME(ernie_hca_compress_last_mark_kernel), dim3((unsigned)((P.M + 255) / 256)), dim3(256), (hipStream_t)stream, P);
             r4d_verdict::stats().dedupe_launches.fetch_add(2, std::memory_order_relaxed);
         }
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_compress_par_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_compress_par), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_compress_par_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
     }
     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
 #ifdef R4D_SYNC_LAUNCH
@@ -1784,6 +2002,14 @@ static int launch_hca_union_attn(const RadArgs* a, RadStream stream, bool with_o
     P.S = (int)wt.shape[0]; P.Bw = (int)wt.shape[1]; P.Bc = (int)ct.shape[1];
     P.bw = (int)wk.shape[2]; P.bc = (int)ck.shape[2]; P.Pw = (int)wk.shape[0]; P.Pc = (int)ck.shape[0];
     P.tok_rows = (tok_rows || blk_rows) ? 1 : 0; P.scale = (float)scale;
+    /* The chained forms at decode heights (r4d_chain.h): the rows ernie_hca_union_attn_bf16 and
+     * ernie_hca_union_attn_origin_bf16 are in kChained behind its group (r4d_chain_groups.h),
+     * so where chaining is on the
+     * engine resolves every launch of the op with `chain` 1 -- the validator pair where validation is
+     * on, and the attention entry the geometry picks (every D == 512, 128 and general variant has a
+     * chained form, so the row's answer does not depend on the variant). Above the family's row limit (r4d_chain.h) every
+     * launch stays plain: the waiting blocks would hold room a wide predecessor needs. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::ROWBLOCKS);
     /* Card form: the validator kernel runs ahead of the attention kernel on the same stream (see ernie_hca_union_validate_kernel). Where the launch completes
      * before it returns and the operands are host memory (not card form), the host scan above has refused already. */
     P.check = hca_gate_on() ? 1 : 0;
@@ -1792,8 +2018,18 @@ static int launch_hca_union_attn(const RadArgs* a, RadStream stream, bool with_o
         const r4d_verdict::Launch vl = r4d_verdict::acquire_gated(r4d_verdict::kFamHca, P.q, P.wk, P.ck, P.pos, P.req, P.wt, P.ct, P.origin, P.sink, P.out);
         if (!vl.ok) return RAD_E_DEVICE;
         P.vc = vl.vc;
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_gate_open_kernel), dim3(1), dim3(32), (hipStream_t)stream, P);
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_validate_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        /* Where chaining is on, the op's validator launches take the chained entry too: the row
+         * ernie_hca_union_attn_origin_bf16 is in kChained behind its group (r4d_chain_groups.h)
+         * on the condition that every
+         * launch of the op carries a record, and the gate word the attention reads is written by the
+         * validator, so the two must be ordered by the chain rather than by a barrier. */
+        if (ch) {
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_gate_open), dim3(1), dim3(32), (hipStream_t)stream, P);
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_union_validate), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        } else {
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_gate_open_kernel), dim3(1), dim3(32), (hipStream_t)stream, P);
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_validate_kernel), dim3((unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        }
         r4d_verdict::stats().validator_launches.fetch_add(2, std::memory_order_relaxed);
     } else {
         const r4d_verdict::Launch vl = r4d_verdict::acquire(r4d_verdict::kFamHca);
@@ -1818,24 +2054,42 @@ static int launch_hca_union_attn(const RadArgs* a, RadStream stream, bool with_o
         if (r4d_ernie::pin::hca_decode(P.M, hca_decode_max)) {
             const dim3 grid((unsigned)H, (unsigned)P.M);
             if (vec) {
-                R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_decode_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_union_attn_d512_decode<true>), grid, dim3(256), (hipStream_t)stream, P);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_decode_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
             } else {
-                R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_decode_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_union_attn_d512_decode<false>), grid, dim3(256), (hipStream_t)stream, P);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_decode_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
             }
         } else {
             const int nwaves = (P.M >= 16 && H >= 8) ? 8 : 4;
             const dim3 grid((unsigned)((H + nwaves - 1) / nwaves), (unsigned)P.M);
             const dim3 block((unsigned)(nwaves * 32));
             if (vec) {
-                R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_kernel<true>), grid, block, (hipStream_t)stream, P);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_union_attn_d512<true>), grid, block, (hipStream_t)stream, P);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_kernel<true>), grid, block, (hipStream_t)stream, P);
             } else {
-                R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_kernel<false>), grid, block, (hipStream_t)stream, P);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_union_attn_d512<false>), grid, block, (hipStream_t)stream, P);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d512_kernel<false>), grid, block, (hipStream_t)stream, P);
             }
         }
     } else if (D == 128) {
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d128_kernel), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_union_attn_d128), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_d128_kernel), dim3((unsigned)H, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
     } else {
-        R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_gen_kernel), dim3((unsigned)H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        if (ch)
+            R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_union_attn_gen), dim3((unsigned)H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
+        else
+            R4D_KLAUNCH(R4D_KNAME(ernie_hca_union_attn_gen_kernel), dim3((unsigned)H, (unsigned)P.M), dim3(256), (hipStream_t)stream, P);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1893,22 +2147,38 @@ int r4d_rad_ernie_hca_wo_a(const RadArgs* a, RadStream stream) {
      * is speed only). Before, 1..16 rows took the lane-strided decode kernel, which sums in another order (R4D_HCA_WOA_DECODE_MAX=65535
      * pinned it for every count, putting prefill on it). Other shapes keep one form for every row count: the decode kernel where it
      * applies, else the general kernel. R4D_HCA_WOA_DECODE_MAX is no longer read. */
+    /* The chained forms at decode heights (r4d_chain.h): the row ernie_hca_wo_a_bf16 is in kChained
+     * (r4d_rows.cpp), and every form the shape can resolve to has one. Above the family's row limit (r4d_chain.h) the
+     * plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(P.M, r4d_chain_family::ROWBLOCKS);
 #if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
     if (contig && ((P.D & 31) == 0) && ((P.R & 31) == 0) && P.R <= 64) {
         if (P.M <= 64) {
             const dim3 grid((unsigned)((P.K + 15) / 16), (unsigned)((P.M + 15) / 16), (unsigned)P.G);
             if (vec_ow) {
-                R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_small_kernel<true>), grid, dim3(kWoASmallWaves * 32), (hipStream_t)stream, P);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_wo_a_wmma_small<true>), grid, dim3(kWoASmallWaves * 32), (hipStream_t)stream, P);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_small_kernel<true>), grid, dim3(kWoASmallWaves * 32), (hipStream_t)stream, P);
             } else {
-                R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_small_kernel<false>), grid, dim3(kWoASmallWaves * 32), (hipStream_t)stream, P);
+                if (ch)
+                    R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_wo_a_wmma_small<false>), grid, dim3(kWoASmallWaves * 32), (hipStream_t)stream, P);
+                else
+                    R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_small_kernel<false>), grid, dim3(kWoASmallWaves * 32), (hipStream_t)stream, P);
             }
             return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
         }
         const dim3 grid((unsigned)((P.K + 127) / 128), (unsigned)((P.M + 63) / 64), (unsigned)P.G);
         if (vec_ow) {
-            R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_tiled_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_wo_a_wmma_tiled<true>), grid, dim3(256), (hipStream_t)stream, P);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_tiled_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
         } else {
-            R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_tiled_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_wo_a_wmma_tiled<false>), grid, dim3(256), (hipStream_t)stream, P);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_wmma_tiled_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
@@ -1916,14 +2186,23 @@ int r4d_rad_ernie_hca_wo_a(const RadArgs* a, RadStream stream) {
     if (contig && (P.hg * P.R <= 4096) && ((P.D & 7) == 0) && ((P.R & 7) == 0)) {
         const dim3 grid((unsigned)((P.K + 7) / 8), (unsigned)P.G, (unsigned)P.M);
         if (vec_ow) {
-            R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_decode_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_wo_a_decode<true>), grid, dim3(256), (hipStream_t)stream, P);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_decode_kernel<true>), grid, dim3(256), (hipStream_t)stream, P);
         } else {
-            R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_decode_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
+            if (ch)
+                R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_wo_a_decode<false>), grid, dim3(256), (hipStream_t)stream, P);
+            else
+                R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_decode_kernel<false>), grid, dim3(256), (hipStream_t)stream, P);
         }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 
-    R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_kernel), dim3((unsigned)G, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    if (ch)
+        R4D_KLAUNCH(R4D_KNAME(r4dchain_ernie_hca_wo_a), dim3((unsigned)G, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
+    else
+        R4D_KLAUNCH(R4D_KNAME(ernie_hca_wo_a_kernel), dim3((unsigned)G, (unsigned)P.M), dim3(128), (hipStream_t)stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

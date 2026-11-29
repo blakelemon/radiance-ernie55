@@ -1061,6 +1061,11 @@ int rad_expert_prefetch_step(RadCtx* c, int layer);
 void* rad_weight_ptr(RadCtx* c, rad_weight w);
 void* rad_buf_ptr(RadCtx* c, rad_buf b);
 
+/* The lane (0 or 1) the next issue launches on, as Ctx holds it. A plugin's own trace of where it
+ * issued an op reads this rather than repeating the lane it meant to select, so the trace cannot say
+ * lane 1 while the issue went to lane 0. */
+int rad_lane_of(RadCtx* c);
+
 #ifdef __cplusplus
 }   /* extern "C" */
 #endif

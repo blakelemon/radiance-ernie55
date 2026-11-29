@@ -390,6 +390,10 @@ static const RadParamSpec pGatedQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("gr
                                                P_STR("dtype"), P_STRO("act") };
 static const RadOperandSpec oGatedQuantFp8[] = { OPD("gate_up"), OUT("q"), OUT("scale"),
                                                  OUT_O("out_bf16") };
+static const RadParamSpec pGateQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"),
+                                              P_STR("dtype"), P_STRO("act") };
+static const RadOperandSpec oGateQuantFp8[] = { OPD("g"), OPD("x"), OUT("q"), OUT("scale"),
+                                                OUT_O("out_bf16") };
 /* `act` is required here, unlike on the quantiser (docs/OPS.md; see ref_gemm_nt_q_gated). `N` is
  * the weight's rows, twice the fused width, so the output is [M, N/2]. */
 static const RadParamSpec pGemmQGated[] = { P_INT("M"), P_INT("N"), P_INT("K"),
@@ -821,8 +825,24 @@ static const RadOperandSpec oErnieMlaSparse[] = { OPD("q"), OPD("q_rope"), OPD("
                                                   WGT("sink"), OUT("out") };
 /* The fp8_ds_mla latent writer (ref_ernie_attn.cpp, kv-fp8-latent). */
 static const RadParamSpec pErnieMlaLatentStore[] = { P_INT("M"), P_INT("latent_dim"), P_INT("rope_dim"), P_INT("block_size"),
-                                                     P_INTO("quant_block"), P_STRO("kv_layout") };
+                                                     P_INTO("quant_block"), P_STRO("kv_layout"),
+                                                     P_INTO("split_world"), P_INTO("split_rank") };
 static const RadOperandSpec oErnieMlaLatentStore[] = { OPD("kv"), OPD("slot_mapping"), INOUT("cache") };
+/* The latent-cache token-split helpers (ref_ernie_latent_split.cpp, P3): the owner-major need list
+ * and the per-rank send-buffer pack that feed the EXISTING all_gather. */
+/* block_size is REQUIRED (1..64, a multiple of world): a device kernel splits a slot into page and offset with it and
+ * sizes its scratch at declare from it, so the schema must not admit a launch without it (core/plugin/loader.cpp refuses a
+ * schema that differs, requiredness included). max_ctx / max_seqs are optional (absent = 0 = not given) and bound the scratch;
+ * libref ignores max_ctx / max_seqs and checks only block_size's geometry. */
+static const RadParamSpec pErnieLatentNeed[] = { P_INT("M"), P_INT("width"), P_INT("world"), P_INT("block_size"),
+                                                 P_INTO("max_ctx"), P_INTO("max_seqs") };
+/* lp_cnt [world] i32 is owner o's distinct-slot count, written on every launch and as 0 on the two data refusals.
+ * cache is optional (the layer's kv_latent [pages, 1, bs, Rb]): present, only shape[0] is read, as the pool page count
+ * that bounds the level-1 bitmap and turns a slot at or past pages*bs into a pad; absent, the bitmap covers every page id. */
+static const RadOperandSpec oErnieLatentNeed[] = { OPD("slots"), OUT("need"), OUT("sl2"), OUT("lp_cnt"), OPD_O("cache") };
+static const RadParamSpec pErnieLatentPack[] = { P_INT("world"), P_INT("rank"), P_INT("block_size") };
+/* lp_cnt is optional (absent = the whole segment): present, only this rank's first lp_cnt[rank] rows are written. */
+static const RadOperandSpec oErnieLatentPack[] = { OPD("need"), OPD("cache"), OUT("send"), OPD_O("lp_cnt") };
 
 /* The HCA compressor (ref_ernie_hca.cpp, story 3-3b): `ratio` is 4 or 128, `layout` bf16_full (default) or
  * fp8_ds_mla, `quant_block` defaults to 64. `M` is the row band; the live rows come from the operands. */
@@ -1053,14 +1073,16 @@ static const RadOperandSpec oGatedNorm[] = { OPD("x"), OPD("z"), WGT("w"), OUT("
 
 /* ---- collectives -------------------------------------------------------------------------- */
 static const RadParamSpec pAllReduce[] = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"),
-                                           P_INT("exact"), P_INTO("min_bytes"),
+                                           P_INT("exact"), P_INTO("min_bytes"), P_INTO("ti8_mode"),
                                            P_INTO("hops"), P_INTO("overlap") };
 /* `y` is optional; absent means in place. libr4d's two-shot rows need it (see ref_all_reduce). */
 static const RadOperandSpec oAllReduce[] = { INOUT("x"), OUT_O("y") };
 
 static const RadParamSpec pAllGather[] = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"),
-                                           P_INTO("row") };
-static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y") };
+                                           P_INTO("row"), P_INTO("count_unit") };
+/* `counts` is optional (i32 [world]): the element count each rank contributes (bytes for u8), clamped to numel
+ * and, with `row`, floored to a whole row; absent, the whole message moves. */
+static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y"), OPD_O("counts") };
 
 /* ---- vocabulary edges --------------------------------------------------------------------- */
 /* `vocab_offset` makes the embedding vocab-parallel, like lm_head. Absent (or 0 with an unsharded
@@ -1975,6 +1997,11 @@ static const RadOpSchema kSchemas[] = {
   "act(gate) * up over a packed [M, 2n] plane, gate half first, then the E4M3 quantiser. "
   "`act` is silu (down_proj's input) or sigmoid (a gated attention o_proj's) and defaults to "
   "silu, which is what docs/OPS.md's `silu_mul` names." },
+{ "gate_quant_fp8", ARR(pGateQuantFp8), ARR(oGateQuantFp8),
+  "act(gate) * up with the gate in its own [M, n] operand beside the up `x`, then the E4M3 "
+  "quantiser. Unlike gated_quant_fp8 the activation is ROUNDED TO BF16 before the product, as the "
+  "unfused `act_mul` stores it, so this is byte-identical to act_mul + quant_act_fp8. `act` "
+  "defaults to sigmoid (a gated attention o_proj's); silu and none are the other modes." },
 { "gemm_nt_q_gated", ARR(pGemmQGated), ARR(oGemmQGated),
   "gemm_nt_q over a [N, K] gate_up plane with gated_quant_fp8's pass in the epilogue, so the "
   "[M, N] bf16 tensor between them is never written. `N` is the WEIGHT's rows, twice the fused "
@@ -2377,7 +2404,28 @@ static const RadOpSchema kSchemas[] = {
   "kv_layout i8_ds_mla (optional; default fp8_ds_mla) stores int8 codes rint(x / s) clamped to [-127, 127] with the exact f32 scale "
   "s = max(absmax, 1e-30) / 127 instead (same row size). kv_layout i10_ds_mla / i12_ds_mla store 10 / 12-bit codes (clamped to +-511 / +-2047, "
   "s = max(absmax, 1e-30) / 511 or 2047) as an int8 high byte per value (code >> 2 or >> 4) followed by the packed low 2 or 4 bits (L / 4 or L / 2 "
-  "bytes, element c at bit (c % (8 / lb)) * lb of byte c / (8 / lb)) before the scales (row L + L / 4 or L / 2 + 4 * L / quant_block + 2 * rope_dim bytes)." },
+  "bytes, element c at bit (c % (8 / lb)) * lb of byte c / (8 / lb)) before the scales (row L + L / 4 or L / 2 + 4 * L / quant_block + 2 * rope_dim bytes). "
+  "Optional split_world W / split_rank r (default 1 / 0): the cache is [pages, 1, block_size, row / W] and holds only the rows whose slot s has s % W == r, at byte (s / block_size) * page + ((s % block_size) / W) * row; other rows are validated but not stored." },
+{ "ernie_latent_need", ARR(pErnieLatentNeed), ARR(oErnieLatentNeed),
+  "The de-duplicated owner-major list of the selected latent slots, identical on every TP rank of a token-split layer. slots [M, width] i32 "
+  "(physical slot, -1 = pad); the owner of slot s is o = s % world. D_o is the sorted distinct non-pad slots owned by o, count_o = |D_o|. "
+  "need [world * cap] i32 (cap = need.shape[0] / world) holds D_o at need[o * cap + k] for k < count_o and -1 for count_o <= k < cap (every "
+  "element is written). sl2 [M, width] i32 is the remap the attention reads staging through: -1 where slots is -1, else o * cap + k with "
+  "D_o[k] == slots[m][j]. A slot below -1, a need length not a multiple of world, a cap below 1, or a count_o above cap refuses (RAD_E_SHAPE) "
+  "before any store. lp_cnt [world] i32 is owner o's distinct-slot count count_o, written on every launch and as 0 on those two data "
+  "refusals (the one output a refusal still defines). block_size is REQUIRED (1..64 and block_size % world == 0: the owner of a slot then depends only on the offset "
+  "within a page); max_ctx and max_seqs are optional and bound a device kernel's scratch, which it sizes at declare from the params alone: one launch references "
+  "at most max_seqs * (ceil(max_ctx / block_size) + 1) distinct pages; libref does not need the bounds and does not check them. The optional cache (this layer's "
+  "kv_latent [pages, 1, block_size, Rb]) is read only for its shape[0] = pages: present, a slot at or past pages*block_size is a pad (-1, no bit, not counted, sl2 -1); "
+  "absent, every non-negative slot is in the pool. Deterministic." },
+{ "ernie_latent_pack", ARR(pErnieLatentPack), ARR(oErnieLatentPack),
+  "Copy this rank's owned latent rows out of its split cache into the send buffer all_gather concatenates. need [world * cap] i32 (an "
+  "ernie_latent_need list); cache [pages, 1, block_size, Rw] u8 IN is this rank's split layer, packed (stride[3] == 1, stride[2] == Rw, "
+  "stride[0] == block_size * Rw); send [cap, R] u8 OUT with R == Rw * world and send.shape[0] == cap = need.shape[0] / world. For k in "
+  "[0, cap): s = need[rank * cap + k]; s == -1 writes R zero bytes to send row k, else the R bytes at cache byte (s / block_size) * "
+  "stride[0] + ((s % block_size) / world) * R. The optional lp_cnt [world] i32 (the need op's counts) bounds the rows: only k < lp_cnt[rank] "
+  "is validated and written, the rest of send is left as it was. A slot below -1, a slot at or past pages * block_size, or a non-negative slot not owned by "
+  "rank (s % world != rank) in this rank's counted rows, or a geometry or dtype violation, refuses before any write." },
 { "ernie_hca_state_write", ARR(pErnieHcaState), ARR(oErnieHcaState),
   "HCA compressor state write: for each row m with slots[m] >= 0 the fp32 state row [kv | score + ape[positions[m] % "
   "ratio]] (width 2 * coff * head_dim, coff 2 at ratio 4 and 1 at ratio 128) is stored at state[slots[m]]; slot -1 "
@@ -2567,7 +2615,9 @@ static const RadOpSchema kSchemas[] = {
   "y is [world_size * numel] with rank r's contribution at offset r * numel. `row` -- one row of "
   "a rank's contribution, in elements -- switches to the ROW-INTERLEAVED placement instead: x is "
   "[rows][row] and y is [rows][world_size][row], so one row of y carries every rank's words for "
-  "that row. The vocab-parallel candidate merge reads exactly that." },
+  "that row. The vocab-parallel candidate merge reads exactly that. The optional counts [world] i32 "
+  "is the element count each rank contributes (bytes for a u8 gather), clamped to numel and, with "
+  "`row`, floored to a whole row; absent, the whole message moves. The rendezvous is unchanged." },
 
 { "embed_lookup", ARR(pEmbedM), ARR(oEmbed),
   "A gather from wte[n_vocab, n_embd]. A negative token id writes a zero row (padding); an id at "
@@ -3308,6 +3358,12 @@ SIMPLE("ref_ernie_mla_sparse_attn", "ernie_mla_sparse_attn", "attn",
 SIMPLE("ref_ernie_mla_latent_store", "ernie_mla_latent_store", "attn",
        "fp8_ds_mla latent row writer: E4M3 codes, f32 power-of-two tile scales, bf16 rope bit for bit",
        "bf16 rows, i32 slots, u8 cache", ref_ernie_mla_latent_store),
+SIMPLE("ref_ernie_latent_need", "ernie_latent_need", "attn",
+       "owner-major de-duplicated list of selected latent slots and the staging remap",
+       "i32 slots, need and sl2", ref_ernie_latent_need),
+SIMPLE("ref_ernie_latent_pack", "ernie_latent_pack", "attn",
+       "copy a rank's owned split-cache latent rows into the all_gather send buffer",
+       "i32 need, u8 cache and send", ref_ernie_latent_pack),
 SIMPLE("ref_ernie_hca_state_write", "ernie_hca_state_write", "attn",
        "HCA compressor fp32 state rows [kv | score + APE[pos % ratio]] at named slots", "f32 rows and state, i32 positions and slots",
        ref_ernie_hca_state_write),
@@ -3450,6 +3506,9 @@ SIMPLE("ref_rmsnorm_quant_fp8", "rmsnorm_quant_fp8", "quant",
 SIMPLE("ref_gated_quant_fp8", "gated_quant_fp8", "quant",
        "act(gate) * up over a packed [M, 2n] plane, then the E4M3 quantiser",
        "bf16 in, fp8_e4m3 out, f32 scale", ref_gated_quant_fp8),
+SIMPLE("ref_gate_quant_fp8", "gate_quant_fp8", "quant",
+       "act(gate) * up over separate gate and up operands, then the E4M3 quantiser",
+       "bf16 in, fp8_e4m3 out, f32 scale", ref_gate_quant_fp8),
 SIMPLE("ref_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
        "gemm_nt_q over a gate_up plane with the gated quantiser in the epilogue",
        "fp8_e4m3 operands, fp8_e4m3 out, f32 scale", ref_gemm_nt_q_gated),

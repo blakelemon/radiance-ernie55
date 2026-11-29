@@ -603,7 +603,7 @@ extern "C" int r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long
         return -8;
     }
 
-    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M);
+    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M, r4d_chain_family::COLLECTIVE);
     const int thr = r4d_act_threads(M, n);
     const long n16 = ((long)M * n) >> 3;
     const long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
@@ -730,7 +730,7 @@ extern "C" int r4d_ar_mhc_pcn_4rank_ti8(long peer_scratch0, long peer_scratch1, 
         return -8;
     }
 
-    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M);
+    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M, r4d_chain_family::COLLECTIVE);
 #define R4D_AMP6_L(FN)                                                                             \
     hipLaunchKernelGGL(FN,                                                                         \
                        dim3((uint32_t)(nb + ep)), dim3(512u), 0, (hipStream_t)stream,              \
@@ -1127,7 +1127,7 @@ extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, lon
         return -8;
     }
 
-    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M);
+    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M, r4d_chain_family::COLLECTIVE);
     const long words16 = ((long)M * n) >> 3;
     const long sh_max = words16 / WS + (words16 % WS ? 1L : 0L);
     if (tail_nbt > 0 && tail_ctr && M >= 5 && M <= 32 && tail_nbt < R4D_AR_WIDE_MAX_BLOCKS &&
@@ -1246,7 +1246,7 @@ extern "C" int r4d_ar_mhc_post_4rank_ti8(long peer_scratch0, long peer_scratch1,
         return -8;
     }
 
-    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M);
+    const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M, r4d_chain_family::COLLECTIVE);
 #define R4D_POST6_L(FN)                                                                            \
     hipLaunchKernelGGL(FN,                                                                         \
                        dim3((uint32_t)(nb + ep)), dim3(512u), 0, (hipStream_t)stream,              \

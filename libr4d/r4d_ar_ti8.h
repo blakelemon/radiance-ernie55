@@ -28,8 +28,11 @@
 #define TI8_REC_OFF TI8_GROUP
 #define TI8_SC_OFF (TI8_GROUP + 4)
 #define TI8_GROUP_BYTES (TI8_SC_OFF + 2)
-#define TI8_RLIM 253.0f               // the ratio limit: the int8 zero-line
-#define TI8_FLOOR_INV (1.0f / 96.0f)  // floor divisor, influences rotation use rate
+#include "r4d_ar_shards.h"   // R4D_AR_TI8_GROUP_BYTES: the slot sizer restates this group's bytes
+static_assert(TI8_GROUP == 32, "the sizer's tiered-int8 need is 38 bytes a 32-element group");
+static_assert(TI8_GROUP_BYTES == R4D_AR_TI8_GROUP_BYTES,
+              "r4d_ar_shards.h restates the tiered-int8 wire's group bytes");
+#include "r4d_ar_ti8_codec.h"   // ti8_pick + the TI8_RLIM/TI8_FLOOR_INV/TI8_CREST_* thresholds + Ti8Mode
 
 __device__ __forceinline__ float ti8_to_f(const float& x) { return x; }
 __device__ __forceinline__ float ti8_to_f(const __half& x) { return __half2float(x); }
@@ -87,6 +90,16 @@ __device__ __forceinline__ float ti8_from_bits16(unsigned short u) {
   c.u = u;
   return ti8_to_f(c.t);
 }
+// Whether the Tier 2 record can carry `f`: the record is the payload dtype's 16 bits, so a value
+// that dtype cannot hold is stored as +-Inf and the group decodes to NaN. A bf16 payload holds any
+// finite float (bf16's exponent is fp32's), so this is always true there; an fp16 payload's fold of
+// eight summands can pass 65504, and such a group must take Tier 3 (which ships no value) instead.
+// A NaN compares false both ways and keeps the tier it had.
+template <typename T>
+__device__ __forceinline__ bool ti8_rec_ok(float f) {
+  const float r = ti8_from_bits16<T>(ti8_bits16<T>(f));
+  return !(r > FLT_MAX) && !(r < -FLT_MAX);
+}
 
 // orthonormal WHT-32 over one group (4 lanes x 8 elements): h=1,2,4 in-register,
 // h=8,16 cross-lane; its own inverse (1/sqrt(32) each way). Must be reached by all
@@ -120,10 +133,13 @@ __device__ __forceinline__ void ti8_wht32(float* v, int lig) {
 // call together (cross-lane classifier and Tier 3 rotation); the caller fans the words out to every
 // destination slot. The _v form consumes values already in registers (the phase-2 reduced vector):
 // Tier 3 rotates v in place, so a caller wanting the reconstruction must decode the wire words as
-// every peer does.
+// every peer does. `mode` (Ti8Mode) selects the outlier classifier -- base (0, the original) or
+// crest (1, advice V1); it is a launch/row parameter threaded from the host, never a kernel env
+// read, and it changes only which tier a group takes, never the wire or the decode.
 template <typename T>
 __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* codes,
-                                                   unsigned int* rec, __half* scale) {
+                                                   unsigned int* rec, __half* scale,
+                                                   int mode = TI8_MODE_BASE) {
   // classifier: max1(+idx,+value), max2, sumsq in one scan, 2-shuffle merges
   float m1 = -1.f, m2 = 0.f, sumsq = 0.f;
   int li = 0;
@@ -144,30 +160,39 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
     const int ogidx = __shfl_xor(gidx, m);
     const float omval = __shfl_xor(mval, m);
     m2 = fmaxf(fminf(m1, om1), fmaxf(m2, om2));
-    if (om1 > m1) { m1 = om1; gidx = ogidx; mval = omval; }
+    // base keeps the original merge (the lower lane's index wins a tie by the merge order). crest
+    // adds the deterministic cross-lane tie-break (lowest group index wins an exact tie), so the
+    // lifted element is the same on every lane even when two lanes share the max.
+    if (om1 > m1 || (mode == TI8_MODE_CREST && om1 == m1 && ogidx < gidx)) {
+      m1 = om1; gidx = ogidx; mval = omval;
+    }
     sumsq += osq;
   }
   const float rms_rest = sqrtf(fmaxf(0.f, sumsq - m1 * m1) * (1.0f / 31.0f));
-  const float delta = rms_rest * TI8_FLOOR_INV;
+  // mn (the smallest significant magnitude) is the base classifier's only; crest ignores it, so the
+  // scan + 2-shuffle reduction is skipped there (the advice's "removes a scan + 2 shuffles").
   float mn = FLT_MAX;
+  if (mode == TI8_MODE_BASE) {
+    const float delta = rms_rest * TI8_FLOOR_INV;
 #pragma unroll
-  for (int i = 0; i < TI8_EPL; ++i) {
-    const float a = fabsf(v[i]);
-    if (a >= delta && a > 0.f && a < mn) mn = a;
+    for (int i = 0; i < TI8_EPL; ++i) {
+      const float a = fabsf(v[i]);
+      if (a >= delta && a > 0.f && a < mn) mn = a;
+    }
+#pragma unroll
+    for (int m = 1; m < TI8_LPG; m <<= 1) mn = fminf(mn, __shfl_xor(mn, m));
   }
-#pragma unroll
-  for (int m = 1; m < TI8_LPG; m <<= 1) mn = fminf(mn, __shfl_xor(mn, m));
 
-  // tier choice; degenerate groups (all zero / nothing significant) hit Tier 1
-  float amax;
-  if (m1 <= TI8_RLIM * mn) {
-    amax = m1;
-    *rec = 0u;
-  } else if (m2 <= TI8_RLIM * mn) {
-    amax = m2;
-    *rec = 1u | ((unsigned int)gidx << 4) |
-           ((unsigned int)ti8_bits16<T>(mval) << 16);
-  } else {
+  // tier choice (r4d_ar_ti8_codec.h ti8_pick, shared with the host meter): degenerate groups (all
+  // zero / nothing significant) hit Tier 1. Tier 2 needs a record that holds its outlier
+  // (ti8_rec_ok): an fp16 payload whose eight-summand fold passed 65504 would store +-Inf and decode
+  // to NaN, so that group takes Tier 3, which ships no value.
+  int tier;
+  float amax = 0.f;
+  unsigned int rc;
+  ti8_pick(mode, m1, m2, mn, rms_rest, gidx, (unsigned int)ti8_bits16<T>(mval),
+           ti8_rec_ok<T>(mval), TI8_CREST_M2_RMS, TI8_CREST_M2_M1, &tier, &amax, &rc);
+  if (tier == TI8_TIER3) {
     ti8_wht32(v, lig);
     float a = 0.f;
 #pragma unroll
@@ -175,11 +200,17 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
 #pragma unroll
     for (int m = 1; m < TI8_LPG; m <<= 1) a = fmaxf(a, __shfl_xor(a, m));
     amax = a;
-    *rec = 2u;
   }
+  *rec = rc;
   *scale = __float2half(amax * (1.0f / 127.0f));
   float s = __half2float(*scale);
-  if (!(s > 0.f)) { s = 1.0f; *scale = __float2half(1.0f); }
+  /* A group whose scale overflows fp16 (amax beyond ~127*65504) rounds to +Inf; the codes would
+   * then be 0 and the decode 0*Inf = NaN. Saturate to the largest finite fp16 scale instead, so the
+   * codes clamp at +-127 and the group decodes lossy but finite (an 8-rank fold of large bf16
+   * summands can reach here where a single rank could not). A tiny/degenerate group (scale underflow
+   * to 0, or NaN) still falls back to 1.0 as before. */
+  if (s > 65504.f) { s = 65504.f; *scale = __float2half(65504.f); }
+  else if (!(s > 0.f)) { s = 1.0f; *scale = __float2half(1.0f); }
   const float inv = 1.0f / s;
   unsigned int w[2] = {0u, 0u};
 #pragma unroll
@@ -193,15 +224,18 @@ __device__ __forceinline__ void ti8_encode_group_v(float* v, int lig, uint2* cod
 
 template <typename T>
 __device__ __forceinline__ void ti8_encode_group(const T* p, int lig, uint2* codes,
-                                                 unsigned int* rec, __half* scale) {
+                                                 unsigned int* rec, __half* scale,
+                                                 int mode = TI8_MODE_BASE) {
   float v[TI8_EPL];
   ti8_load8(p, v);
-  ti8_encode_group_v<T>(v, lig, codes, rec, scale);
+  ti8_encode_group_v<T>(v, lig, codes, rec, scale, mode);
 }
 
 // Decode one lane's 8 elements back to the original domain (dequant, then the Tier 2
 // patch or the Tier 3 inverse rotation per the tag). Group-uniform tags keep the Tier 3
-// shuffles convergent.
+// shuffles convergent. The decoder is MODE-INDEPENDENT: it reads only the record tag (rec & 3),
+// which means the same tier in base and crest, so no mode parameter is needed or wanted here -- a
+// base-encoded group and a crest-encoded group decode by the identical path.
 template <typename T>
 __device__ __forceinline__ void ti8_decode_group(uint2 codes, unsigned int rec, float s,
                                                  int lig, float* v) {

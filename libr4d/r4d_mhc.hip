@@ -5,6 +5,7 @@
 #include "r4d_args.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_chain.h"
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -372,7 +373,10 @@ __global__ __launch_bounds__(256) void mhc_pre_glm_wide_kernel(
     }
 }
 
-__global__ void mhc_post_kernel(const uint16_t* x, const uint16_t* h, const float* post,
+/* The body of either form, a __device__ function because both forms return early (a column past
+ * n); every block has to reach r4d_chain_done exactly once (r4d_chain.h), so the chained entry
+ * brackets the call rather than the body bracketing itself. */
+__device__ __forceinline__ void mhc_post_body(const uint16_t* x, const uint16_t* h, const float* post,
                                 const float* comb, uint16_t* out, int n, int hc, long xp, long hp,
                                 long pp, long cp, long op) {
     const long r = blockIdx.y;
@@ -388,7 +392,7 @@ __global__ void mhc_post_kernel(const uint16_t* x, const uint16_t* h, const floa
 
 // mhc_post at four streams, eight columns of every output stream a thread: each input word is
 // loaded once instead of once per output stream. Every output keeps mhc_post_kernel's order.
-__global__ void mhc_post_vec_kernel(const uint16_t* x, const uint16_t* h, const float* post,
+__device__ __forceinline__ void mhc_post_vec_body(const uint16_t* x, const uint16_t* h, const float* post,
                                     const float* comb, uint16_t* out, int n, long xp, long hp,
                                     long pp, long cp, long op) {
     const long r = blockIdx.y;
@@ -425,6 +429,34 @@ __global__ void mhc_post_vec_kernel(const uint16_t* x, const uint16_t* h, const 
         }
         *reinterpret_cast<uint4*>(out + r * op + (long)k * n + i) = uint4{ o[0], o[1], o[2], o[3] };
     }
+}
+
+/* The plain entries, and the chained ones (r4dchain*, r4d_chain.h) the launcher picks at decode
+ * heights: the wait in front of the body, the add behind it, so a thread that returns early still
+ * reaches the add exactly once. */
+__global__ void mhc_post_kernel(const uint16_t* x, const uint16_t* h, const float* post,
+                                const float* comb, uint16_t* out, int n, int hc, long xp, long hp,
+                                long pp, long cp, long op) {
+    mhc_post_body(x, h, post, comb, out, n, hc, xp, hp, pp, cp, op);
+}
+__global__ void r4dchain_mhc_post(const uint16_t* x, const uint16_t* h, const float* post,
+                                  const float* comb, uint16_t* out, int n, int hc, long xp, long hp,
+                                  long pp, long cp, long op) {
+    r4d_chain_wait();
+    mhc_post_body(x, h, post, comb, out, n, hc, xp, hp, pp, cp, op);
+    r4d_chain_done();
+}
+__global__ void mhc_post_vec_kernel(const uint16_t* x, const uint16_t* h, const float* post,
+                                    const float* comb, uint16_t* out, int n, long xp, long hp,
+                                    long pp, long cp, long op) {
+    mhc_post_vec_body(x, h, post, comb, out, n, xp, hp, pp, cp, op);
+}
+__global__ void r4dchain_mhc_post_vec(const uint16_t* x, const uint16_t* h, const float* post,
+                                      const float* comb, uint16_t* out, int n, long xp, long hp,
+                                      long pp, long cp, long op) {
+    r4d_chain_wait();
+    mhc_post_vec_body(x, h, post, comb, out, n, xp, hp, pp, cp, op);
+    r4d_chain_done();
 }
 
 __global__ void mhc_contract_kernel(const uint16_t* h, uint16_t* x, int n, int hc, long hp,
@@ -598,10 +630,27 @@ int post_body(const RadArgs* a, RadStream stream) {
     const auto aligned = [](const RadTensor& t) {
         return ((uintptr_t)t.data & 15) == 0 && t.stride[0] % 8 == 0;
     };
-    if (hc == 4 && n % 8 == 0 && aligned(x) && aligned(h) && aligned(o))
+    /* The chained forms at decode heights (r4d_chain.h): the row mhc_post_bf16 is in kChained
+     * (r4d_rows.cpp), so where chaining is on the engine resolves this launch with `chain` 1. Above
+     * the family's row limit (r4d_chain.h) the plain entry, as everywhere else. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows, r4d_chain_family::ROWBLOCKS);
+    if (hc == 4 && n % 8 == 0 && aligned(x) && aligned(h) && aligned(o)) {
+        if (ch)
+            return R4D_EMIT(stream, r4dchain_mhc_post_vec, dim3((n / 8 + 255) / 256, (unsigned)rows),
+                            dim3(256), 0, (const uint16_t*)x.data, (const uint16_t*)h.data,
+                            (const float*)p.data, (const float*)c.data, (uint16_t*)o.data, n,
+                            (long)x.stride[0], (long)h.stride[0], (long)p.stride[0], (long)c.stride[0],
+                            (long)o.stride[0]);
         return R4D_EMIT(stream, mhc_post_vec_kernel, dim3((n / 8 + 255) / 256, (unsigned)rows),
                         dim3(256), 0, (const uint16_t*)x.data, (const uint16_t*)h.data,
                         (const float*)p.data, (const float*)c.data, (uint16_t*)o.data, n,
+                        (long)x.stride[0], (long)h.stride[0], (long)p.stride[0], (long)c.stride[0],
+                        (long)o.stride[0]);
+    }
+    if (ch)
+        return R4D_EMIT(stream, r4dchain_mhc_post, dim3((n * hc + 255) / 256, (unsigned)rows),
+                        dim3(256), 0, (const uint16_t*)x.data, (const uint16_t*)h.data,
+                        (const float*)p.data, (const float*)c.data, (uint16_t*)o.data, n, hc,
                         (long)x.stride[0], (long)h.stride[0], (long)p.stride[0], (long)c.stride[0],
                         (long)o.stride[0]);
     return R4D_EMIT(stream, mhc_post_kernel, dim3((n * hc + 255) / 256, (unsigned)rows), dim3(256),

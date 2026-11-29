@@ -190,6 +190,13 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
 /* ------------------------------------------------------------------ all_gather */
 /* y is [world_size * numel] with rank r's contribution at offset r * numel.
  *
+ * The optional third operand `counts` (i32 [world]) bounds the copy: counts[r] is the number of
+ * ELEMENTS of x's dtype (bytes for u8) rank r contributes, so rank r's first counts[r] elements
+ * are placed and the rest of its slice is left as it was. A count is clamped to numel and, for a
+ * row-interleaved gather, floored to a whole row, so it can never place a partial row or write past
+ * the result; absent, every element moves, byte-identical to the gather without counts. The
+ * rendezvous is the same either way: every rank publishes and waits exactly as before.
+ *
  * A gather moves bytes, not numbers. The vocab-parallel candidate merge gathers (id, score) pairs
  * as an opaque u32 payload of i32 ids and f32 bit patterns. Through float, the -1 empty-candidate
  * id (0xFFFFFFFF) becomes 4294967296.0f, which stores back as zero (undefined), and ids above 2^24
@@ -206,8 +213,32 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     const int64_t esz = rad_dtype_bytes(x->dtype, 1);
     if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
 
+    /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
+     * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
+     * candidate merge reads (one row of candidates per sampled position at one stride). */
+    const int64_t row = p_int(a, "row", 0);
+    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
+    /* The optional counts, clamped the way the device clamps them (r4d_ar_gather_chunk.h). */
+    const RadTensor* ct = t_in(a, 2);
+    int64_t cnt[REF_MAX_RANKS];
+    bool counted = ct && ct->data;
+    const int64_t cunit = p_int(a, "count_unit", 1);
+    if (counted) {
+        if (ct->rank != 1 || ct->dtype != RAD_I32 || ct->shape[0] != world) return RAD_E_SHAPE;
+        for (int r = 0; r < world; ++r) {
+            const int64_t v = ld_int(ct->dtype, ct->data, (int64_t)r * ct->stride[0]);
+            const int64_t unit = cunit > 0 ? cunit : 1;   /* `count_unit`: elements a count stands for */
+            int64_t w = v < 0 ? nel : v * unit;          /* a negative count is the whole message */
+            if (w > nel) w = nel;
+            if (row > 0 && row < nel) w = w / row * row;
+            else { w = (w * esz + 15) / 16 * 16 / esz; if (w > nel) w = nel; }   /* the device's copy unit: whole 16-byte words */
+            cnt[r] = w;
+        }
+    }
+    const int64_t mine = counted ? cnt[a->rank] : nel;
+
     if (world <= 1) {
-        for (int64_t i = 0; i < nel; ++i)
+        for (int64_t i = 0; i < mine; ++i)
             std::memcpy((char*)y->data + offlin(y, i) * esz,
                         (const char*)x->data + offlin(x, i) * esz, (size_t)esz);
         return RAD_OK;
@@ -215,19 +246,16 @@ int ref_all_gather(const RadArgs* a, RadStream) {
 
     RAD_REF_TRY(publish(a->rank, world, x, nel));
     Group& g = group();
-    /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
-     * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
-     * candidate merge reads (one row of candidates per sampled position at one stride). */
-    const int64_t row = p_int(a, "row", 0);
-    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
-    for (int r = 0; r < world; ++r)
-        for (int64_t i = 0; i < nel; ++i) {
+    for (int r = 0; r < world; ++r) {
+        const int64_t n = counted ? cnt[r] : nel;
+        for (int64_t i = 0; i < n; ++i) {
             const int64_t o = (row > 0 && row < nel)
                                   ? (i / row) * (world * row) + (int64_t)r * row + (i % row)
                                   : (int64_t)r * nel + i;
             std::memcpy((char*)y->data + offlin(y, o) * esz,
                         (const char*)g.slot[r] + i * esz, (size_t)esz);
         }
+    }
 
     /* y is separate from x, but ranks must not start the next collective while a peer still reads
      * this one's input; the barrier also keeps call sequences paired. */

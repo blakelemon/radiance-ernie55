@@ -374,11 +374,20 @@ void r4d_ar_wht6_dims(int* group, int* bits, int* chunk_elems); // rotated-6-bit
 // reduction: `out` is 2 * n_elem elements, this rank's input at rank * n_elem and the peer's at
 // (1 - rank) * n_elem. `dtype` only gives the element size; the payload is never summed, because
 // the vocab-parallel sampler gathers (u32 token id, f32 logit) pairs.
+//
+// `chunk_words` (0 = the whole message) and `kbase` are a slot-capped instance's (r4d_ar_entry.hip,
+// R4D_AG_SLOT_MAX_BYTES): the entry calls once a chunk, moving `chunk_words` 16-byte words from
+// `kbase` on, and the placement still indexes the whole message -- so the bytes are the single-shot
+// gather's. The chunk count is a function of the message and the slot alone (r4d_ar_gather_chunk.h).
+// `counts` (0 = absent) is the optional i32 [world] element count per rank: the sender pushes only
+// its first counts[rank] elements and the receiver places only counts[r] from each source, while
+// every handshake runs as without it (r4d_ar_gather_chunk.h, r4d_ag_chunk_lim).
 void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                          long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                          long dtype, long rank, long row_elems, long stream, long nblocks,
                          long nthreads, long drain, long acq, long dpitch,
-                         long spitch, long stage = 0);
+                         long spitch, long stage = 0, long chunk_words = 0, long kbase = 0,
+                         long counts = 0, long cunit = 1);
 
 // ---- all-reduce: one-shot, push, 4 or 8 ranks over P2P -------------------------------------
 // The same algorithm at width (r4d_ar_oneshot_Nrank_exact.hip). Peer arguments are in ascending
@@ -407,13 +416,32 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
 // ---- all-gather at width (r4d_ar_gather_Nrank.hip) ------------------------------------------
 // The 2-rank gather's placement on the wide family's transport: `out` is world * n_elem elements,
 // rank r's slice at r * n_elem, or row-interleaved [rows][world][row] when row_elems > 0. Shares
-// the wide all-reduce's instance (scratch, [block][source] flags, seq counters).
+// the wide all-reduce's instance (scratch, [block][source] flags, seq counters). `chunk_words` /
+// `kbase` as r4d_ar_gather_2rank's (0, 0 = the whole message in one launch), and `counts` its
+// optional i32 [world] element count per rank (0 = absent).
 void r4d_ar_gather_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
                          long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
                          long slot_stride16, long inp, long out, long n_elem, long dtype,
                          long rank, long row_elems, long stream, long nblocks, long nthreads,
                          long drain, long acq, long pub, long dpitch,
-                         long spitch);
+                         long spitch, long chunk_words = 0, long kbase = 0, long counts = 0, long cunit = 1);
+void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                         long peer_flags0, long peer_flags1, long peer_flags2,
+                         long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                         long inp, long out, long n_elem, long dtype, long rank, long row_elems,
+                         long stream, long nblocks, long nthreads, long drain, long acq, long pub,
+                         long gate, long gate_ctr, long dpitch, long spitch, long chain,
+                         long chunk_words = 0, long kbase = 0, long counts = 0, long cunit = 1);
+void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                         long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                         long peer_scratch6, long peer_flags0, long peer_flags1,
+                         long peer_flags2, long peer_flags3, long peer_flags4,
+                         long peer_flags5, long peer_flags6, long my_scratch,
+                         long my_flags, long seq_ctrs, long slot_stride16, long inp,
+                         long out, long n_elem, long dtype, long rank, long row_elems,
+                         long stream, long nblocks, long nthreads, long drain, long acq,
+                         long pub, long dpitch, long spitch, long chunk_words = 0,
+                         long kbase = 0, long counts = 0, long cunit = 1);
 void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -508,7 +536,8 @@ void r4d_ar_twoshot_8rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
                                       long peer_flags5, long peer_flags6, long my_scratch,
                                       long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                       long out, long n_elem, long rank, long stream,
-                                      long nblocks, long nthreads, long drain, long acq, long pub);
+                                      long nblocks, long nthreads, long drain, long acq, long pub,
+                                      long chain);
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -525,25 +554,42 @@ void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
 // its start, each handshake's arrival and release, its end. r4d_selftest --perfar8 --timeline
 // reads it.
 // The tiered int8 wire on both two-shot hops (r4d_ar_twoshot_Nrank_ti8.hip; codec in
-// r4d_ar_ti8.h), 3 or 4 ranks. Int8 groups of 32 with an fp16 scale and a per-group record
+// r4d_ar_ti8.h), 3, 4 or 8 ranks. Int8 groups of 32 with an fp16 scale and a per-group record
 // (T1 plain, T2 top-1-exact, T3 wht32), 38 bytes/group; tiering is deterministic and
 // bit-identical across ranks. Peer order and flag layout as the exact pair; slot stride in bytes
-// (the wire is not 16B-aligned), holding two wire images; the encoder writes its own slot too (no
-// loc_pack). numel must be whole 32-element groups, split over the ranks as evenly as they divide
+// (the wire is not 16B-aligned), holding two wire images. Phase 1 reads this rank's own
+// contribution exact from the input at fold time and writes no own slot; phase 2 writes this
+// rank's own slot (region B) with the wire of the reduced group, so there is no loc_pack -- the
+// encoder never needs a packed copy of its own message. numel must be whole 32-element groups,
+// split over the ranks as evenly as they divide
 // (the first ng % ws shards one group longer), with every slot laid out for the longest shard.
-// The 4-rank entry still requires numel % 128 == 0, the even split.
+// The 4- and 8-rank entries still require numel % (32 * ws) == 0, the even split (128 and 256).
+// The 8-rank entry serves only messages at or above `min_bytes` that tile 256 and fit the
+// two-shot's bound; any other size is refused (RAD_E_SHAPE), never served by another kernel on
+// the same instance (packet TI8-TWOOP).
+// `mode` is the tiered-int8 outlier classifier (Ti8Mode: 0 base, 1 crest), a launch parameter the
+// entry point resolves from the op's `ti8_mode` param; it changes only which tier a group takes.
 void r4d_ar_twoshot_3rank_ti8(long peer_scratch0, long peer_scratch1, long peer_flags0,
                               long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
-                              long nthreads, long drain, long acq, long pub);
+                              long nthreads, long drain, long acq, long pub, int mode);
 void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                               long peer_flags0, long peer_flags1, long peer_flags2,
                               long my_scratch, long my_flags, long seq_ctrs,
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
                               long nthreads, long drain, long acq, long pub, long gate,
-                              long gate_ctr);
+                              long gate_ctr, int mode);
+void r4d_ar_twoshot_8rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                              long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                              long peer_scratch6, long peer_flags0, long peer_flags1,
+                              long peer_flags2, long peer_flags3, long peer_flags4,
+                              long peer_flags5, long peer_flags6, long my_scratch,
+                              long my_flags, long seq_ctrs, long slot_stride_bytes, long inp,
+                              long out, long n_elem, long dtype, long rank, long stream,
+                              long nblocks, long nthreads, long drain, long acq, long pub,
+                              int mode);
 void r4d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // ---- GEMM ----------------------------------------------------------------------------------

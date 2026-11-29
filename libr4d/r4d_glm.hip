@@ -440,9 +440,12 @@ constexpr int kPairSmallWaves = 16;
 // B the same over the columns). Wave 0 adds the chunk partials in chunk order into a total from zero: the tiled kernel's arithmetic,
 // row by row (the rows of a WMMA tile do not mix), with all the chunks of a tile in flight at once instead of one serial chain.
 // Rows past m read row m - 1 (as the tiled kernel does) and are not stored.
-__global__ void __launch_bounds__(kPairSmallWaves * 32)
-    gemm_nt_f32_bf16_kc_small_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
-                                     float* __restrict__ y, long xp, long wp, long yp, int m, int n, int k) {
+//
+// The body is shared by the plain and chained entries below and holds nothing chain-related: the
+// chained entry brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h).
+__device__ __forceinline__ void gemm_nt_f32_bf16_kc_small_body(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y, long xp,
+    long wp, long yp, int m, int n, int k) {
     constexpr int KC = kPairKC, W = kPairSmallWaves;
     __shared__ v8f part[W][32];
     const int tid = (int)threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -484,17 +487,41 @@ __global__ void __launch_bounds__(kPairSmallWaves * 32)
     }
 }
 
+__global__ void __launch_bounds__(kPairSmallWaves * 32)
+    gemm_nt_f32_bf16_kc_small_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+                                     float* __restrict__ y, long xp, long wp, long yp, int m, int n, int k) {
+    gemm_nt_f32_bf16_kc_small_body(x, w, y, xp, wp, yp, m, n, k);
+}
+__global__ void __launch_bounds__(kPairSmallWaves * 32)
+    r4dchain_gemm_nt_f32_bf16_kc_small(const uint16_t* __restrict__ x,
+                                       const uint16_t* __restrict__ w, float* __restrict__ y, long xp,
+                                       long wp, long yp, int m, int n, int k) {
+    r4d_chain_wait();
+    gemm_nt_f32_bf16_kc_small_body(x, w, y, xp, wp, yp, m, n, k);
+    r4d_chain_done();
+}
+
 // The row-identity GEMM of gemm_nt_f32_pair: every row count takes the chunked WMMA sum, so a row's f32 output is the same bits
 // alone, in a decode step, a verify step or a prefill chunk. Up to kPairSmallMax rows the small-row kernel (a block per 16 x 16 tile,
 // the chunks in parallel), above it the LDS-tiled kernel with the tile configs of gemm_f32_bf16_dispatch. The bound is speed only.
 constexpr long kPairSmallMax = 64;
-int gemm_f32_bf16_kc(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& y, long n, long k) {
+/* `chain`: the chained form of the small-row kernel (r4d_chain.h), at decode heights. The tiled
+ * forms above kPairSmallMax rows are the prefill band and stay plain. */
+int gemm_f32_bf16_kc(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& y,
+                     long n, long k, bool chain) {
     const long rows = x.shape[0];
     if (rows <= kPairSmallMax)
-        return R4D_EMIT(stream, gemm_nt_f32_bf16_kc_small_kernel,
-                        dim3((unsigned)((n + 15) / 16), (unsigned)((rows + 15) / 16)), dim3(kPairSmallWaves * 32), 0,
-                        (const uint16_t*)x.data, (const uint16_t*)w.data, (float*)y.data, x.stride[0], w.stride[0],
-                        y.stride[0], (int)rows, (int)n, (int)k);
+        return chain
+                   ? R4D_EMIT(stream, r4dchain_gemm_nt_f32_bf16_kc_small,
+                              dim3((unsigned)((n + 15) / 16), (unsigned)((rows + 15) / 16)),
+                              dim3(kPairSmallWaves * 32), 0, (const uint16_t*)x.data,
+                              (const uint16_t*)w.data, (float*)y.data, x.stride[0], w.stride[0],
+                              y.stride[0], (int)rows, (int)n, (int)k)
+                   : R4D_EMIT(stream, gemm_nt_f32_bf16_kc_small_kernel,
+                              dim3((unsigned)((n + 15) / 16), (unsigned)((rows + 15) / 16)),
+                              dim3(kPairSmallWaves * 32), 0, (const uint16_t*)x.data,
+                              (const uint16_t*)w.data, (float*)y.data, x.stride[0], w.stride[0],
+                              y.stride[0], (int)rows, (int)n, (int)k);
     if (rows >= 1024 && n >= 256) return gemm_f32_bf16_wmma<2, 4, 2, 2, kPairKC>(stream, x, w, y, n, k);
     return gemm_f32_bf16_wmma<2, 2, 2, 2, kPairKC>(stream, x, w, y, n, k);
 }
@@ -619,14 +646,17 @@ __global__ void __launch_bounds__(64)
     }
 }
 
+// The body is shared by the two entries below and holds nothing chain-related: the chained entry
+// brackets the call with r4d_chain_wait / r4d_chain_done (r4d_chain.h), so a wave past the rows or
+// columns that returns from the body still reconverges at the completion in the entry. That return
+// is wave-uniform (c is the wave, r0 the block row) and the body has no block barrier behind it --
+// only __shfl_xor within the wave -- so it is the plain kernel's own property and is unchanged.
+// gemm_nt_f32_bf16_pair_vec_kernel and r4dchain_gemm_nt_f32_bf16_pair_vec are the two forms.
 template <int RM, int U, bool VEC8>
-__global__ void __launch_bounds__(128)
-    gemm_nt_f32_bf16_pair_vec_kernel(const uint16_t* __restrict__ x,
-                                     const uint16_t* __restrict__ w0,
-                                     const uint16_t* __restrict__ w1,
-                                     float* __restrict__ y0, float* __restrict__ y1,
-                                     long xp, long w0p, long w1p, long y0p, long y1p,
-                                     int m, int n, int k) {
+__device__ __forceinline__ void gemm_nt_f32_bf16_pair_vec_body(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w0,
+    const uint16_t* __restrict__ w1, float* __restrict__ y0, float* __restrict__ y1, long xp,
+    long w0p, long w1p, long y0p, long y1p, int m, int n, int k) {
     const int lane = (int)threadIdx.x & 31;
     const int c = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
     const int r0 = (int)blockIdx.y * RM;
@@ -692,15 +722,45 @@ __global__ void __launch_bounds__(128)
 }
 
 template <int RM, int U, bool VEC8>
+__global__ void __launch_bounds__(128)
+    gemm_nt_f32_bf16_pair_vec_kernel(const uint16_t* __restrict__ x,
+                                     const uint16_t* __restrict__ w0,
+                                     const uint16_t* __restrict__ w1,
+                                     float* __restrict__ y0, float* __restrict__ y1,
+                                     long xp, long w0p, long w1p, long y0p, long y1p,
+                                     int m, int n, int k) {
+    gemm_nt_f32_bf16_pair_vec_body<RM, U, VEC8>(x, w0, w1, y0, y1, xp, w0p, w1p, y0p, y1p, m, n, k);
+}
+template <int RM, int U, bool VEC8>
+__global__ void __launch_bounds__(128)
+    r4dchain_gemm_nt_f32_bf16_pair_vec(const uint16_t* __restrict__ x,
+                                       const uint16_t* __restrict__ w0,
+                                       const uint16_t* __restrict__ w1,
+                                       float* __restrict__ y0, float* __restrict__ y1, long xp,
+                                       long w0p, long w1p, long y0p, long y1p, int m, int n, int k) {
+    r4d_chain_wait();
+    gemm_nt_f32_bf16_pair_vec_body<RM, U, VEC8>(x, w0, w1, y0, y1, xp, w0p, w1p, y0p, y1p, m, n, k);
+    r4d_chain_done();
+}
+
+template <int RM, int U, bool VEC8>
 int gemm_f32_bf16_pair_vec(RadStream stream, const RadTensor& x, const RadTensor& w0,
-                           const RadTensor& w1, const RadTensor& y0, const RadTensor& y1,
-                           long n, long k) {
+                           const RadTensor& w1, const RadTensor& y0, const RadTensor& y1, long n,
+                           long k, bool chain) {
     const long m = x.shape[0];
-    return R4D_EMIT(stream, (gemm_nt_f32_bf16_pair_vec_kernel<RM, U, VEC8>),
-                    dim3((unsigned)((n + 3) / 4), (unsigned)((m + RM - 1) / RM), 2u), dim3(128), 0,
-                    (const uint16_t*)x.data, (const uint16_t*)w0.data, (const uint16_t*)w1.data,
-                    (float*)y0.data, (float*)y1.data, x.stride[0], w0.stride[0], w1.stride[0],
-                    y0.stride[0], y1.stride[0], (int)m, (int)n, (int)k);
+    return chain
+               ? R4D_EMIT(stream, (r4dchain_gemm_nt_f32_bf16_pair_vec<RM, U, VEC8>),
+                          dim3((unsigned)((n + 3) / 4), (unsigned)((m + RM - 1) / RM), 2u),
+                          dim3(128), 0, (const uint16_t*)x.data, (const uint16_t*)w0.data,
+                          (const uint16_t*)w1.data, (float*)y0.data, (float*)y1.data, x.stride[0],
+                          w0.stride[0], w1.stride[0], y0.stride[0], y1.stride[0], (int)m, (int)n,
+                          (int)k)
+               : R4D_EMIT(stream, (gemm_nt_f32_bf16_pair_vec_kernel<RM, U, VEC8>),
+                          dim3((unsigned)((n + 3) / 4), (unsigned)((m + RM - 1) / RM), 2u),
+                          dim3(128), 0, (const uint16_t*)x.data, (const uint16_t*)w0.data,
+                          (const uint16_t*)w1.data, (float*)y0.data, (float*)y1.data, x.stride[0],
+                          w0.stride[0], w1.stride[0], y0.stride[0], y1.stride[0], (int)m, (int)n,
+                          (int)k);
 }
 
 int gemm_f32_pair_body(const RadArgs* a, RadStream stream) {
@@ -720,8 +780,14 @@ int gemm_f32_pair_body(const RadArgs* a, RadStream stream) {
         y0.stride[1] != 1 || y1.stride[1] != 1 || x.stride[0] < k || w0.stride[0] < k ||
         w1.stride[0] < k || y0.stride[0] < n || y1.stride[0] < n)
         return RAD_E_SHAPE;
+    /* The chained forms (r4d_chain.h) at decode heights: the row gemm_nt_f32_pair_bf16 is in
+     * kChained (r4d_rows.cpp). This op is TWO launches at every layout -- the chunked sum runs once
+     * per weight, the f32 tile likewise, and only the vector kernels take both halves in one -- so
+     * each of them is given the chained entry and the engine's record reaches whichever launch it
+     * wrote one for; a launch without a record runs plain and keeps the packet's barrier bit. */
+    const long rows = x.shape[0];
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows, r4d_chain_family::ROWBLOCKS);
     if (w0.dtype == RAD_BF16) {
-        const long rows = x.shape[0];
         const bool vec8 = (((uintptr_t)x.data & 15u) == 0) && (((uintptr_t)w0.data & 15u) == 0) &&
                           (((uintptr_t)w1.data & 15u) == 0) && ((x.stride[0] & 7) == 0) &&
                           ((w0.stride[0] & 7) == 0) && ((w1.stride[0] & 7) == 0);
@@ -732,25 +798,24 @@ int gemm_f32_pair_body(const RadArgs* a, RadStream stream) {
          * orders; they served 1..8 rows and more than 8 rows before, which made the value depend on the step's row count (R4D_PAIR_VEC_MAX
          * pinned the vector form for every count, at the cost of the tensor cores at prefill). */
         if (vec8 && k >= 32 && (k & 31) == 0) {
-            int rc = gemm_f32_bf16_kc(stream, x, w0, y0, n, k);
+            int rc = gemm_f32_bf16_kc(stream, x, w0, y0, n, k, chain);
             if (rc < 0) return rc;
-            return gemm_f32_bf16_kc(stream, x, w1, y1, n, k);
+            return gemm_f32_bf16_kc(stream, x, w1, y1, n, k, chain);
         }
 #endif
         /* Other layouts: the vector kernels for every row count (they agree with each other bit for bit, emu band_pair). */
         if (vec8) {
-            if (rows == 2) return gemm_f32_bf16_pair_vec<2, 2, true>(stream, x, w0, w1, y0, y1, n, k);
-            if (rows <= 4) return gemm_f32_bf16_pair_vec<4, 2, true>(stream, x, w0, w1, y0, y1, n, k);
-            return gemm_f32_bf16_pair_vec<8, 2, true>(stream, x, w0, w1, y0, y1, n, k);
+            if (rows == 2) return gemm_f32_bf16_pair_vec<2, 2, true>(stream, x, w0, w1, y0, y1, n, k, chain);
+            if (rows <= 4) return gemm_f32_bf16_pair_vec<4, 2, true>(stream, x, w0, w1, y0, y1, n, k, chain);
+            return gemm_f32_bf16_pair_vec<8, 2, true>(stream, x, w0, w1, y0, y1, n, k, chain);
         }
-        return gemm_f32_bf16_pair_vec<8, 1, false>(stream, x, w0, w1, y0, y1, n, k);
+        return gemm_f32_bf16_pair_vec<8, 1, false>(stream, x, w0, w1, y0, y1, n, k, chain);
     }
-    const long rows = x.shape[0];
     auto run_f32 = [&](const RadTensor& w, const RadTensor& y) {
-        if (n <= 8) return gemm_f32_tile<4, 1>(stream, x, w, y, n, k, false);
-        if (rows <= 16 || (rows < 64 && n < 128)) return gemm_f32_tile<2, 2, 16>(stream, x, w, y, n, k, false);
-        if (rows < 64) return gemm_f32_tile<8, 1, 8>(stream, x, w, y, n, k, false);
-        return gemm_f32_tile<8, 4>(stream, x, w, y, n, k, false);
+        if (n <= 8) return gemm_f32_tile<4, 1>(stream, x, w, y, n, k, chain);
+        if (rows <= 16 || (rows < 64 && n < 128)) return gemm_f32_tile<2, 2, 16>(stream, x, w, y, n, k, chain);
+        if (rows < 64) return gemm_f32_tile<8, 1, 8>(stream, x, w, y, n, k, chain);
+        return gemm_f32_tile<8, 4>(stream, x, w, y, n, k, chain);
     };
     int rc = run_f32(w0, y0);
     if (rc < 0) return rc;

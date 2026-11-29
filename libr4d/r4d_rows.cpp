@@ -23,6 +23,7 @@
  */
 
 #include "r4d_plugin.h"
+#include "r4d_ar_shards.h"   // the one-shot bounds the constraints below restate
 #include "rad_abi_layout.h"
 
 #include <dirent.h>
@@ -39,6 +40,8 @@ int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, voi
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "r4d_chain_groups.h"
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 #define NELEM(a) ((int)(sizeof(a) / sizeof((a)[0])))
@@ -69,9 +72,12 @@ int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, voi
  * scratch and flags directly. The engine measures this at launch (rad_types.h, device.p2p). */
 #define C_P2P       C_EQ(RAD_FACT_P2P, 1)
 
-/* libr4d's R4D_AR_TWOSHOT_WIDE_MAX_ELEMS, restated because this file must not include r4d.h.
- * r4d_ar_entry.hip static_asserts the two against each other. */
+/* libr4d's R4D_AR_TWOSHOT_WIDE_MAX_ELEMS, restated as a macro because this file must not include
+ * r4d.h and prints the bound with R4D_XSTR. r4d_ar_entry.hip static_asserts it against r4d.h, and
+ * the assert below against the slot sizer's copy, so the three cannot drift. */
 #define R4D_AR_TWOSHOT_WIDE_MAX_ELEMS 268435456
+static_assert(R4D_AR_TWOSHOT_WIDE_MAX_ELEMS == R4D_AR_SHARDS_WIDE_MAX_ELEMS,
+              "r4d_ar_shards.h restates this bound for the slot sizer");
 
 /* The largest message, in elements (1 MiB of a 16-bit payload), a 4- or 8-rank exact all-reduce
  * keeps on the one-shot; above it the two-shot rows take it. The one-shot sends (ws-1)*N bytes per
@@ -80,12 +86,14 @@ int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, voi
  * measured crossover: on Qwen3.8-Flash-Next (5 KiB per row) the largest decode message is 640 KiB
  * (32 sequences verifying four tokens) and a 2048-token prefill chunk is 10 MiB. A multiple of 128
  * (see pAllReduce's `numel`). */
-#define R4D_AR_WIDE_ONESHOT_MAX_ELEMS 524288
 /* The same bound at eight ranks, where the one-shot's (ws-1)*N is seven times the message and
  * loses early: on eight R9700 the two-shot is faster from 16384 elements on (21.6 against 26.3
  * us), at a 48-row decode message of 4096 wide 3.4 times. A multiple of 64, the 8-rank
- * two-shot's DIV. */
-#define R4D_AR_8RANK_ONESHOT_MAX_ELEMS 8192
+ * two-shot's DIV.
+ *
+ * Both bounds are r4d_ar_shards.h's (R4D_AR_WIDE_ONESHOT_MAX_ELEMS, R4D_AR_8RANK_ONESHOT_MAX_ELEMS):
+ * the slot sizer needs them too, and it is HIP-free so the host selftest can hold the rule to the
+ * rows. This file prints them with R4D_XSTR, so they stay macros. */
 #define R4D_XSTR(v) R4D_STR(v)
 #define R4D_STR(v)  #v
 
@@ -907,6 +915,10 @@ static const RadParamSpec pAllReduce[] = {
      * the bytes it saves) depends on the link's bandwidth, which the deployment knows. Exact rows
      * ignore it. */
     { "min_bytes",  RAD_P_INT, RAD_OPTIONAL },
+    /* The tiered-int8 outlier classifier (Ti8Mode: 0 base, 1 crest). A parameter so it reaches the
+     * device kernel as a launch argument, not a per-rank env read; the ti8 rows read it, exact rows
+     * ignore it. Absent means base (today's classifier). */
+    { "ti8_mode",   RAD_P_INT, RAD_OPTIONAL },
     /* A request for one-shot (1) or two-shot (2). Declared because docs/OPS.md's schema is the
      * union of every plugin's and libref accepts it; no row here reads it, since the message size
      * picks the two-shot. */
@@ -935,12 +947,18 @@ static const RadParamSpec pAllGather[] = {
      * [rows][row] and y [rows][world_size][row], so the vocab-parallel candidate merge reads each
      * position's gathered candidates at one row stride. */
     { "row",        RAD_P_INT, RAD_OPTIONAL },
+    /* Elements one `counts` unit stands for (default 1): the latent gather counts rows of lp_R bytes. */
+    { "count_unit", RAD_P_INT, RAD_OPTIONAL },
 };
-/* Both required (the third field is `optional`): the output is world_size times the input, so
- * there is no in-place form. */
+/* `x` and `y` are required (the third field is `optional`): the output is world_size times the
+ * input, so there is no in-place form. `counts` is optional (i32 [world]): the element count each
+ * rank contributes (bytes for a u8 gather), clamped to numel and, with `row`, floored to a whole
+ * row; absent, the whole message moves. It bounds the copy only -- the launch grid and every
+ * handshake are the uncounted gather's. */
 static const RadOperandSpec oAllGather[] = {
     { "x", RAD_OPD_IN,  0 },
     { "y", RAD_OPD_OUT, 0 },
+    { "counts", RAD_OPD_IN, 1 },
 };
 
 /* ------------------------------------------------------------------------------------- GEMM */
@@ -2231,12 +2249,37 @@ static const RadParamSpec pErnieMlaSparse[] = {
     P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("rope_dim"), P_INT("block_size"),
     P_INTO("num_pages"), P_INT("width"), P_F64("scale"), P_STRO("kv_layout"), P_INTO("quant_block")
 };
-/* The fp8_ds_mla latent writer (kv-fp8-latent): the latent row [L | R] bf16 -> one u8 cache row. */
+/* The fp8_ds_mla latent writer (kv-fp8-latent): the latent row [L | R] bf16 -> one u8 cache row.
+ * The two trailing parameters are token split: split_world W (default 1) and split_rank r (default 0). */
 static const RadParamSpec pErnieMlaLatentStore[] = {
-    P_INT("M"), P_INT("latent_dim"), P_INT("rope_dim"), P_INT("block_size"), P_INTO("quant_block"), P_STRO("kv_layout")
+    P_INT("M"), P_INT("latent_dim"), P_INT("rope_dim"), P_INT("block_size"), P_INTO("quant_block"), P_STRO("kv_layout"),
+    P_INTO("split_world"), P_INTO("split_rank")
 };
 static const RadOperandSpec oErnieMlaLatentStore[] = {
     { "kv", RAD_OPD_IN, 0 }, { "slot_mapping", RAD_OPD_IN, 0 }, { "cache", RAD_OPD_INOUT, 0 }
+};
+/* The token-split latent pack (libref/ref_ernie_latent_split.cpp): this rank's owned rows out of its split cache into the all_gather send buffer. */
+/* The token-split latent need list (libref/ref_ernie_latent_split.cpp): the owner-major de-duplicated slots and the remap. block_size
+ * is REQUIRED (1..64, a multiple of world): the DEVICE kernel splits a slot into page and offset with it and sizes its scratch at
+ * declare from it, so a launch without it cannot run and the schema must not admit one (the launcher would only refuse it). max_ctx /
+ * max_seqs are optional (absent = 0 = not given) and bound the scratch. The schema must carry the same params as libref's
+ * (core/plugin/loader.cpp refuses a schema that differs, requiredness included); libref ignores max_ctx / max_seqs and checks only
+ * block_size's geometry. */
+static const RadParamSpec pErnieLatentNeed[] = { P_INT("M"), P_INT("width"), P_INT("world"), P_INT("block_size"),
+                                                 P_INTO("max_ctx"), P_INTO("max_seqs") };
+/* lp_cnt [world] i32 is owner o's distinct-slot count, the fourth output; the pack and the all_gather read it to move only the
+ * counted rows. Required (the plugin always passes it), and 0 on a refusal, the one output a refusal still defines.
+ * cache is optional (the layer's kv_latent [pages, 1, bs, Rb]): present, only shape[0] is read, as the pool page count that
+ * bounds the level-1 bitmap and turns a slot at or past pages*bs into a pad; absent, the bitmap covers every page id. */
+static const RadOperandSpec oErnieLatentNeed[] = {
+    { "slots", RAD_OPD_IN, 0 }, { "need", RAD_OPD_OUT, 0 }, { "sl2", RAD_OPD_OUT, 0 },
+    { "lp_cnt", RAD_OPD_OUT, 0 }, { "cache", RAD_OPD_IN, 1 }
+};
+static const RadParamSpec pErnieLatentPack[] = { P_INT("world"), P_INT("rank"), P_INT("block_size") };
+/* lp_cnt is optional (absent = cap, the old whole-segment pack): present, only this rank's first lp_cnt[rank] rows are written. */
+static const RadOperandSpec oErnieLatentPack[] = {
+    { "need", RAD_OPD_IN, 0 }, { "cache", RAD_OPD_IN, 0 }, { "send", RAD_OPD_OUT, 0 },
+    { "lp_cnt", RAD_OPD_IN, 1 }
 };
 static const RadOperandSpec oErnieMlaSparse[] = {
     { "q", RAD_OPD_IN, 0 }, { "q_rope", RAD_OPD_IN, 0 }, { "kv", RAD_OPD_IN, 0 },
@@ -3824,7 +3867,27 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("ernie_dsa_topk_tiled", pErnieDsaTopkTiled, oErnieDsaTopkTiled, "ERNIE DSA indexer logits + top-k + window selection in context tiles with a running top-k (the score plane is a tile)."),
     SCHEMA("ernie_mla_project", pErnieMlaProject, oErnieMlaProject, "ERNIE MLA kv_b_proj absorb/expand projection (bf16)."),
     SCHEMA("ernie_mla_sparse_attn", pErnieMlaSparse, oErnieMlaSparse, "ERNIE MLA absorbed sparse latent attention with per-head sink (bf16 cache, or kv_layout fp8_ds_mla)."),
-    SCHEMA("ernie_mla_latent_store", pErnieMlaLatentStore, oErnieMlaLatentStore, "ERNIE MLA latent row writer for the fp8_ds_mla cache (E4M3 codes, f32 power-of-two tile scales, bf16 rope)."),
+    SCHEMA("ernie_mla_latent_store", pErnieMlaLatentStore, oErnieMlaLatentStore, "ERNIE MLA latent row writer for the fp8_ds_mla cache (E4M3 codes, f32 power-of-two tile scales, bf16 rope). Optional split_world W / split_rank r (default 1 / 0): the cache is [pages, 1, block_size, row / W] and holds only the rows whose slot s has s % W == r, at byte (s / block_size) * page + ((s % block_size) / W) * row; other rows are validated but not stored."),
+    SCHEMA("ernie_latent_need", pErnieLatentNeed, oErnieLatentNeed,
+           "The de-duplicated owner-major list of the selected latent slots, identical on every TP rank of a token-split layer. slots [M, width] i32 "
+           "(physical slot, -1 = pad); the owner of slot s is o = s % world. D_o is the sorted distinct non-pad slots owned by o, count_o = |D_o|. "
+           "need [world * cap] i32 (cap = need.shape[0] / world) holds D_o at need[o * cap + k] for k < count_o and -1 for count_o <= k < cap (every "
+           "element is written). sl2 [M, width] i32 is the remap the attention reads staging through: -1 where slots is -1, else o * cap + k with "
+           "D_o[k] == slots[m][j]. A slot below -1, a need length not a multiple of world, a cap below 1, or a count_o above cap refuses (RAD_E_SHAPE) "
+           "before any store. lp_cnt [world] i32 is owner o's distinct-slot count count_o, written on every launch and as 0 on those two data refusals "
+           "(the one output a refusal still defines). block_size is REQUIRED (1..64 and block_size % world == 0: the owner of a slot then depends only on the offset "
+           "within a page); max_ctx and max_seqs are optional and bound a device kernel's scratch, which it sizes at declare from the params alone: one launch references "
+           "at most max_seqs * (ceil(max_ctx / block_size) + 1) distinct pages; libref does not need the bounds and does not check them. The optional cache (this layer's "
+           "kv_latent [pages, 1, block_size, Rb]) is read only for its shape[0] = pages: present, the device bounds its level-1 page bitmap to ceil(pages/32) words and a "
+           "slot at or past pages*block_size is a pad (-1, no bit, not counted); absent, the bitmap covers every page id. Deterministic."),
+    SCHEMA("ernie_latent_pack", pErnieLatentPack, oErnieLatentPack,
+           "Copy this rank's owned latent rows out of its split cache into the send buffer all_gather concatenates. need [world * cap] i32 (an "
+           "ernie_latent_need list); cache [pages, 1, block_size, Rw] u8 IN is this rank's split layer, packed (stride[3] == 1, stride[2] == Rw, "
+           "stride[0] == block_size * Rw); send [cap, R] u8 OUT with R == Rw * world and send.shape[0] == cap = need.shape[0] / world. For k in "
+           "[0, cap): s = need[rank * cap + k]; s == -1 writes R zero bytes to send row k, else the R bytes at cache byte (s / block_size) * "
+           "stride[0] + ((s % block_size) / world) * R. The optional lp_cnt [world] i32 (the need op's counts) bounds the rows: only k < lp_cnt[rank] "
+           "is validated and written, the rest of send is left as it was. A need entry below -1, at or past pages*block_size, or a non-pad slot this rank does not "
+           "own (s % world != rank) in this rank's counted rows refuses (RAD_E_SHAPE) before any store."),
     SCHEMA("ernie_situ_mul", pErnieSituMul, oGateUp,
            "y[.., i] = beta * tanh(gate / beta) * sigmoid(gate) * linear_beta * tanh(up / linear_beta), ERNIE SiTU gated product; GATE IS THE FIRST HALF of the fused [M, 2n] plane; beta and linear_beta finite and positive (ERNIE 4 and 25); f32 arithmetic, one rounding to y dtype."),
     SCHEMA("silu_mul", pMnDtype, oGateUp,
@@ -4305,7 +4368,10 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("all_gather", pAllGather, oAllGather,
            "y is [world_size * numel] with rank r's contribution at offset r * numel. The bytes are "
            "moved and never summed: the vocab-parallel sampler's payload is (u32 token id, f32 "
-           "logit) pairs and an id lane read as f32 is a denormal."),
+           "logit) pairs and an id lane read as f32 is a denormal. The optional counts [world] i32 "
+           "is the element count each rank contributes (bytes for a u8 gather), clamped to numel "
+           "and, with `row`, floored to a whole row; it bounds the copy only, never the grid or a "
+           "handshake."),
     SCHEMA("gemm_nt", pGemmNtRI, oGemmNt,
            "C[M,N] = A[M,K] @ B[N,K]^T, unquantised."),
     SCHEMA("gemm_nt_q", pGemmNtQ, oGemmNtQ,
@@ -5454,17 +5520,17 @@ static const RadConstraint cGdnGatedRmsNorm[] = {
  * spellings of each type are listed because the arch blocks declare `bf16`/`fp32` and
  * core/sample/sampler.cpp `f32` (r4d_ar_dtype_code accepts either). */
 static const RadConstraint cArGather2[] = {
-    C_EQ("world_size", 2), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 2), C_IN("dtype", "bf16 fp16 f16 fp32 f32 u8"),
     C_P2P,
 };
 /* The same gather at a width whose handshake is the wide family's tree, not one peer flag; the
  * dtype set is cArGather2's. */
 static const RadConstraint cArGather4[] = {
-    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32 u8"),
     C_P2P,
 };
 static const RadConstraint cArGather8[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32 u8"),
     C_P2P,
 };
 
@@ -5481,7 +5547,7 @@ static const RadConstraint cArExact[] = {
     C_P2P,
 };
 static const RadConstraint cArGather3[] = {
-    C_EQ("world_size", 3), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 3), C_IN("dtype", "bf16 fp16 f16 fp32 f32 u8"),
     C_P2P,
 };
 static const RadConstraint cArExact3[] = {
@@ -5523,6 +5589,16 @@ static const RadConstraint cArTsExact8[] = {
     C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_P2P,
 };
+/* The same at `overlap` 1 (tArTs8Lane), so the pipelined prefill of the collectives overlap (and the
+ * combined indexer row split) does not get the wide launch above, which holds the card beside the
+ * other piece's work. The eight-rank entry already takes its grid from the tune config, so this row
+ * only selects the narrow default; the arithmetic is the wide row's, bit for bit. */
+static const RadConstraint cArTsExact8Lane[] = {
+    C_EQ("world_size", 8), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_DIV("numel", 64), C_GE("numel", R4D_AR_8RANK_ONESHOT_MAX_ELEMS + 1),
+    C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
+    C_EQ("overlap", 1), C_P2P,
+};
 static const RadConstraint cArWht6[] = {
     C_EQ("world_size", 2), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 64),
     C_P2P,
@@ -5549,6 +5625,11 @@ static const RadConstraint cArTi8Ts4[] = {
 static const RadConstraint cArTi8Ts4Lane[] = {
     C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
     C_EQ("overlap", 1), C_P2P,
+};
+/* DIV 256 = 32 x 8: the eight-rank two-shot shards evenly in whole groups (numel tiles 256). */
+static const RadConstraint cArTi8Ts8[] = {
+    C_EQ("world_size", 8), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 256),
+    C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS), C_P2P,
 };
 
 /* ---- GEMM ------------------------------------------------------------------------------------
@@ -5848,6 +5929,12 @@ static const RadConstraint cErnieDsaTopkTiled[] = { C_GE("M", 1), C_LE("M", 6553
                                                     C_GE("topk", 1), C_LE("topk", 2048), C_GE("window", 1), C_GE("block_size", 1) };
 static const RadConstraint cErnieMlaProject[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_GE("k_dim", 1), C_GE("v_dim", 1), C_GE("latent_dim", 1) };
 static const RadConstraint cErnieMlaLatentStore[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("latent_dim", 1), C_LE("latent_dim", 2048), C_GE("rope_dim", 1), C_GE("block_size", 1) };
+static const RadConstraint cErnieLatentPack[] = { C_GE("world", 1), C_GE("block_size", 1), C_GE("rank", 0) };
+/* block_size, max_ctx and max_seqs are OPTIONAL in this op's schema (libref's, field for field), and a constraint on a key the
+ * geometry does not name does not hold (core/util/rad_util.cpp, constraint_holds), so a C_GE("block_size", 1) here would make the
+ * op's only row unreachable for a declare that omits it -- which libref accepts. The device's narrower contract (block_size in
+ * [1, 64] and a multiple of world) is therefore checked in the launcher and the scratch hook, which refuse with RAD_E_SHAPE. */
+static const RadConstraint cErnieLatentNeed[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("width", 1), C_GE("world", 1) };
 static const RadConstraint cErnieMlaSparse[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_GE("latent_dim", 1), C_LE("latent_dim", 2048), C_GE("rope_dim", 1), C_LE("rope_dim", 512), C_GE("block_size", 1), C_GE("width", 1) };
 static const RadConstraint cRouterSigmoid[] = { C_GE("M", 1),        C_LE("M", 65535),
                                                 C_GE("n_expert", 1), C_LE("n_expert", 512),
@@ -6633,6 +6720,20 @@ static const RadTunable tArQ84[] = {
  * all-reduce pinned, 4 blocks beat 8 by about 1.6 % at 18K-64K tokens, and 8 beat 16 and 24. */
 static const int64_t kArNblocksLane4[] = { 0, 4, 8, 16, 24 };
 static const RadTunable tArTs4Lane[] = {
+  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
+  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
+  { "ts_min",   kArTsMin,    NELEM(kArTsMin),    32768, "unused here (tAr says why it is declared)" },
+};
+/* The eight-rank two-shot beside compute (`overlap` 1, cArTsExact8Lane): four blocks of 1024 threads,
+ * the four-rank lane's narrow launch (tArTs4Lane). The wide tAr launch scales to the message and
+ * clamps at eight blocks of 1024, each a whole CU spinning on a peer flag; beside the other piece's
+ * GEMMs four blocks leave more of the card to compute. The eight-rank entry reads nblocks/nthreads
+ * from this config, so the row only changes the default grid -- the same per-element fold, bit for bit.
+ * Tunable (RADIANCE_TUNE=all_reduce:nblocks=..,nthreads=..). Not separately measured on eight cards;
+ * a deployment whose all-reduce is the longer of the two can widen it back with nblocks=0. */
+static const RadTunable tArTs8Lane[] = {
   { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
@@ -7941,6 +8042,18 @@ static const RadKernelInfo kKernels[] = {
   ROW(cErnieMlaLatentStore), NOTUNE,
   nullptr, nullptr, r4d_rad_ernie_mla_latent_store, nullptr, nullptr, nullptr,
   r4d_shape_ernie_mla_latent_store },
+{ "ernie_latent_need_i32", "ernie_latent_need", "attn",
+  "ERNIE latent split need list and remap, a two-level page/offset bitmap", "M <= 65535, width >= 1, world 2/4/8, block_size REQUIRED 1..64 and a multiple of world; max_ctx / max_seqs bound the distinct pages",
+  "i32 slots, need and sl2", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cErnieLatentNeed), NOTUNE,
+  nullptr, nullptr, r4d_rad_ernie_latent_need, r4d_rad_ernie_latent_need_scratch, nullptr, nullptr,
+  r4d_shape_ernie_latent_need },
+{ "ernie_latent_pack_u8", "ernie_latent_pack", "attn",
+  "ERNIE latent split send-buffer pack, one block a row", "world >= 1, block_size >= 1, rank in [0, world); need length a multiple of world; a need entry outside this rank's segment stores nothing",
+  "i32 need, u8 split cache rows of block_size * Rw bytes, u8 send rows of R = Rw * world bytes", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cErnieLatentPack), NOTUNE,
+  nullptr, nullptr, r4d_rad_ernie_latent_pack, nullptr, nullptr, nullptr,
+  r4d_shape_ernie_latent_pack },
 { "ernie_situ_mul_bf16", "ernie_situ_mul", "elem",
   "ERNIE SiTU gated product over a fused [M, 2n] gate_up",
   "n >= 1, 1 <= M <= 65535; the gate is the first half; beta and linear_beta finite and positive; pitched rows",
@@ -9561,39 +9674,57 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_8rank_exact, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
+/* The row above at `overlap` 1: the same entry point and the same arithmetic; a narrow launch
+ * (tArTs8Lane: four blocks of 1024) that leaves the CUs to the compute running beside it. */
+{ "ar_twoshot_8rank_exact_lane", "all_reduce", "ar",
+  "all-reduce (sum), reduce-scatter + all-gather over P2P IPC scratch, per-block pipelined "
+  "handshake; narrow launch beside compute",
+  "exactly 8 ranks, all peer-accessible, overlap 1; messages above "
+  R4D_XSTR(R4D_AR_8RANK_ONESHOT_MAX_ELEMS) " elements, two hops; shares the wide family's "
+  "flag/seq/scratch set; message must shard evenly over the ranks; in place; cudagraph-safe",
+  "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks "
+  "and to the wide row",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_TWOSHOT + 1,
+  ROW(cArTsExact8Lane), ROW(tArTs8Lane), nullptr,
+  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_8rank_exact, nullptr, nullptr, nullptr,
+  r4d_shape_all_reduce },
+
 { "ar_gather_2rank", "all_gather", "ar",
   "all-gather, one-shot push over P2P IPC scratch, per-block flag handshake",
   "exactly 2 ranks, peer-accessible; y is [2 * numel] with rank r's input at r * numel; "
-  "scratch sized by the full message; cudagraph-safe",
+  "scratch sized by the full message, or by R4D_AG_SLOT_MAX_BYTES on a u8 instance (the gather is "
+  "then issued a chunk at a time, each a complete gather); cudagraph-safe",
   "any payload -- the bytes are moved, never summed, so the (u32 id, f32 logit) pairs the "
   "vocab-parallel sampler gathers survive intact",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArGather2), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_gather_2rank, nullptr, nullptr, nullptr,
+  r4d_rad_ar_gather_init, r4d_rad_ar_fini, r4d_rad_ar_gather_2rank, nullptr, nullptr, nullptr,
   r4d_shape_all_gather },
 
 { "ar_gather_4rank", "all_gather", "ar",
   "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
   "exactly 4 ranks, all peer-accessible; y is [4 * numel] with rank r's input at r * numel; one "
-  "scratch slot per (parity, source rank); shares the wide family's flag/seq/scratch set; "
+  "scratch slot per (parity, source rank); shares the wide family's flag/seq/scratch set; the slot "
+  "is capped by R4D_AG_SLOT_MAX_BYTES on a u8 instance, which is then issued a chunk at a time; "
   "cudagraph-safe",
   "any payload -- the bytes are moved, never summed, so the (u32 id, f32 logit) pairs the "
   "vocab-parallel sampler gathers survive intact",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArGather4), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
+  r4d_rad_ar_gather_init, r4d_rad_ar_fini, r4d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
   r4d_shape_all_gather },
 
 { "ar_gather_8rank", "all_gather", "ar",
   "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
   "exactly 8 ranks, all peer-accessible; y is [8 * numel] with rank r's input at r * numel; one "
-  "scratch slot per (parity, source rank); shares the wide family's flag/seq/scratch set; "
+  "scratch slot per (parity, source rank); shares the wide family's flag/seq/scratch set; the slot "
+  "is capped by R4D_AG_SLOT_MAX_BYTES on a u8 instance, which is then issued a chunk at a time; "
   "cudagraph-safe",
   "any payload -- the bytes are moved, never summed, so the (u32 id, f32 logit) pairs the "
   "vocab-parallel sampler gathers survive intact",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArGather8), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_gather_8rank, nullptr, nullptr, nullptr,
+  r4d_rad_ar_gather_init, r4d_rad_ar_fini, r4d_rad_ar_gather_8rank, nullptr, nullptr, nullptr,
   r4d_shape_all_gather },
 
 { "ar_oneshot_2rank_exact", "all_reduce", "ar",
@@ -9639,12 +9770,13 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "all-gather, one-shot push over P2P IPC scratch, the wide family's per-block handshake",
   "exactly 3 ranks, all peer-accessible; y is [3 * numel] with rank r's input at r * numel, or "
   "row-interleaved [rows][3][row] when `row` is given; shares the wide family's "
-  "flag/seq/scratch set; cudagraph-safe",
+  "flag/seq/scratch set; the slot is capped by R4D_AG_SLOT_MAX_BYTES on a u8 instance, which is "
+  "then issued a chunk at a time; cudagraph-safe",
   "any payload -- the bytes are moved, never summed, so the (u32 id, f32 logit) pairs the "
   "vocab-parallel sampler gathers survive intact",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArGather3), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_gather_3rank, nullptr, nullptr, nullptr,
+  r4d_rad_ar_gather_init, r4d_rad_ar_fini, r4d_rad_ar_gather_3rank, nullptr, nullptr, nullptr,
   r4d_shape_all_gather },
 { "ar_oneshot_3rank_exact", "all_reduce", "ar",
   "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake",
@@ -9711,6 +9843,19 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT + 1,
   ROW(cArTi8Ts4Lane), ROW(tArTs4Lane), nullptr,
   r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_ti8, nullptr, nullptr, nullptr,
+  r4d_shape_all_reduce },
+
+{ "ar_twoshot_8rank_ti8", "all_reduce", "ar",
+  "all-reduce (sum), reduce-scatter + all-gather; both hops ride the tiered-int8 wire (double "
+  "quant, the owner storing the decode of its own words) -- lossy",
+  "exactly 8 ranks, all peer-accessible; groups of 32 per shard (numel tiles 256); serves only "
+  "messages at or above min_bytes that tile 256 and fit the two-shot's bound -- any other size is "
+  "refused at issue (the caller declares the exact op for those); cudagraph-safe",
+  "bf16 / fp16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in "
+  "ascending rank order, bit-identical across ranks",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
+  ROW(cArTi8Ts8), ROW(tAr), nullptr,
+  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_8rank_ti8, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
 /* ---------------------------------------------------------------------------------- GEMM ---- */
@@ -12430,6 +12575,7 @@ struct HostTwin {
 
 RadInitFn host_init_for(RadInitFn f) {
     if (f == r4d_rad_ar_init)          return r4d_rad_ar_host_init;
+    if (f == r4d_rad_ar_gather_init)   return r4d_rad_ar_gather_host_init;
     if (f == r4d_rad_ar_ln_init)       return r4d_rad_ar_ln_host_init;
     if (f == r4d_rad_ar_hc_wide_init)  return r4d_rad_ar_hc_wide_host_init;
     if (f == r4d_rad_ar_mhc_wide_init) return r4d_rad_ar_mhc_wide_host_init;
@@ -12607,7 +12753,9 @@ extern "C" int rad_kernel_chain(int i) {
         /* Flash-Next's decode pass: the connection's fused read, the fused router and the
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
-         * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
+         * quantisers (the gated one for E4M3 codes too, which the w4 experts read). The
+         * two-operand gate . x -> quantise (gate_quant_fp8) is this packet's: it is behind the
+         * `gateq` group (r4d_chain_groups.h), not in this list. */
         "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
@@ -12688,13 +12836,53 @@ extern "C" int rad_kernel_chain(int i) {
         "l2_clip_bf16", "attn_res_mix_bf16",
         "act_mul_bf16", "gemm_nt_f32_bf16",
         "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
+        /* ERNIE 5.5's decode: the trailing-slice rotary (both of its kernels, the R <= 64 table in
+         * the arguments and the table in the row's own memory) and the router's top-k between the
+         * two projections and the dispatch, one wave a row, in both forms the plugin declares: the
+         * fused one-row form a decode step resolves to, and the split one above one row.
+         * ...and the model's own small kernels, every launch of each: the mHC pre-collapse (its
+         * partials and the finish over them, or the single-launch fallback, so one chain record
+         * brackets the op whichever form the geometry resolves to), the mHC post add, the value-head
+         * mixing, projection and apply (every geometry variant the launchers can pick, the u4 and
+         * fast forms and the fallbacks among them), the HCA query preparation, the inverse-RoPE
+         * grouped wo_a projection, the compressor's pool and the state write (one launch at every
+         * height that chains; their dedupe preludes run only above kDedupeRows rows), the compressor
+         * window's slot gather with a per-request origin, the MLA absorb/expand projection at every
+         * row block, the indexer's query and key (both the one-wave scan and the parallel grid), the
+         * per-head column slice and the fp8 latent row writer.
+         * The rows packets CHAIN3A and CHAIN3B added are NOT here: each is behind its group in
+         * r4d_chain_groups.h (R4D_CHAIN_GROUPS), so a run without the variable chains exactly the
+         * rows above -- what production chains. Not ernie_dsa_topk_tiled: its tile loop is
+         * host-driven (a launch a tile, the host bound between them), so it is not one launch per
+         * op. */
+        "ernie_rope_tail_bf16", "ernie_router_topk_f32", "ernie_router_topk_scatter_f32",
+        "ernie_mhc_pre_rms_bf16", "ernie_add_mhc_post_bf16",
+        "ernie_vha_mix_bf16", "ernie_vha_proj_bf16", "ernie_vha_apply_bf16",
+        "ernie_hca_q_prep_bf16", "ernie_hca_wo_a_bf16", "ernie_hca_compress_bf16",
+        "ernie_hca_state_write_f32", "ernie_hca_gather_slots_origin_i32",
+        "ernie_mla_project_bf16", "ernie_idx_query_e4m3", "ernie_idx_key_e4m3",
+        "ernie_head_slice_bf16", "ernie_mla_latent_store_fp8_ds_mla",
         "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
         "sconv_res_bf16", "sconv_res_add_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
+        /* The GEMM band's decode forms (packet CHAIN2a): the canonical fp8 weights with an fp8 or
+         * bf16 activation and f32 scales (every form a step of up to 32 rows takes -- the matvec,
+         * the K-parallel WMMA decode and the legacy tile), the MXFP4 experts (the small-M form and
+         * the expert-major band; the P64, prefill and row-group forms start at 512 routed rows),
+         * the paired f32 projection (two launches an op, each with a chained entry: the chunked
+         * WMMA sum per weight, or the f32 tile) and the routed slots' counting sort, which is one
+         * launch at M * top_k <= 1024 and four above it. */
+        "gemm_fp8a8_f32scale", "gemm_fp8a16_f32scale", "moe_gemm_mxfp4a8",
+        "gemm_nt_f32_pair_bf16", "moe_scatter_i32",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
+    /* CHAINGROUPS: the rows this packet added, each behind its group (r4d_chain_groups.h). Unset
+     * leaves exactly the list above. The answer is the whole predicate: select.cpp turns it into
+     * the launch's `chain` parameter, and every launcher takes its chained entry only where that
+     * parameter is set, so a row that is off both answers "not chained" and launches plain. */
+    if (r4d_chain_groups::row_enabled(k->name)) return 2;
     /* The host-mailbox twins (host_twins, --p2p off) of the two-rank fused writes: the same
      * launcher and kernels as the rows they are generated from, so the same chained forms. Only
      * these two: the other collectives' twins have not been run chained through the mailbox. */
