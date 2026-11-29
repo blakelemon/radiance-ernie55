@@ -44,7 +44,10 @@ What the plugin covers:
 
 It is served through radiance's OpenAI-compatible and Anthropic-compatible HTTP APIs like any other
 model. For status, layout, conversion, the serving configuration and known gaps, see
-[`docs/ERNIE55.md`](docs/ERNIE55.md). Model weights are not included.
+[`docs/ERNIE55.md`](docs/ERNIE55.md). Model weights are not included. The served `.rad` is converted
+from Baidu's ERNIE-5.5-Flash-Preview checkpoint in two `rad-convert` passes, the trunk and then the
+DSpark drafter. The MXFP4 routed experts and the block-FP8 trunk are kept as the checkpoint ships them;
+see [Converting a checkpoint](docs/ERNIE55.md#converting-a-checkpoint).
 
 ### Latent cache partition (DCP)
 
@@ -124,7 +127,9 @@ It also uses `server: kernels: libavx,libr4d,spechub,libref`, `kv-cache-dtype: f
   prose decodes at well under half the speed of predictable text.
 - **Launch-to-launch variation:** decode varies from launch to launch. The adaptive draft-window
   controller settles differently each time.
-- **IQR-V4 recipe:** `data/recipes/ernie55-iqr-v4.recipe` is a plan, not a working conversion.
+- **IQR-V4 recipe (parked):** `data/recipes/ernie55-iqr-v4.recipe` is a plan to re-quantise the
+  experts into radiance's own 4-bit format; the plugin cannot load that format yet. The served model
+  does not use it.
 - **Prefill delays other streams:** as in other engines that batch prefill, a request that is
   prefilling delays the other streams.
 - **Lossy all-reduce wire rejected:** a lossy, quantised all-reduce wire for prefill
