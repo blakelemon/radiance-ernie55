@@ -57,34 +57,32 @@ exist), and `docs/ernie55/iqr-v4-gap.md` records the gap.
 ## Converting a checkpoint
 
 `rad-convert` reads the HuggingFace directory and writes a `.rad` container. The ERNIE rules are
-recipes, and the plugin's build-up switches are `--set` keys. The served model is
-ERNIE-5.5-Flash-Preview converted in two passes. Neither pass re-quantises anything: the MXFP4 routed
-experts and the block-FP8 trunk are written as the checkpoint ships them. The recipes only store the
-mHC mixers as F32 and dequantise a few small attention projections to BF16, which is exact.
+recipes, and the plugin's build-up switches are `--set` keys. Nothing is re-quantised: the MXFP4
+routed experts and the block-FP8 trunk of ERNIE-5.5-Flash-Preview are written as the checkpoint ships
+them. The recipes only store the mHC mixers as F32 and dequantise a few small attention projections
+to BF16, which is exact. One run converts the trunk and the DSpark drafter (the DSpark recipe's header
+gives the same invocation):
 
-1. The trunk, without the drafter (the base container):
+```
+rad-convert /models/ernie55-flash-preview -o <out>.rad --tokenizer <ckpt>/tokenizer.json \
+    --recipe data/recipes/ernie55-preview-dspark.recipe \
+    --set ernie55_quant_forward=1 --set ernie55_dspark=1 --max-spec 7 --kv-cache-dtype bf16 \
+    --max-tok 2048 --max-ctx 200000
+```
 
-   ```
-   rad-convert /models/ernie55-flash-preview -o <base>.rad --kernels libref \
-       --recipe data/recipes/ernie55-preview.recipe --set ernie55_quant_forward=1 \
-       --max-tok 1024 --max-ctx 65536
-   ```
-
-2. The trunk plus the DSpark drafter. `--reuse` copies the trunk weights from the base container, and
-   the DSpark recipe's header gives the same invocation:
-
-   ```
-   rad-convert /models/ernie55-flash-preview -o <out>.rad --tokenizer <ckpt>/tokenizer.json \
-       --reuse <base>.rad --recipe data/recipes/ernie55-preview-dspark.recipe \
-       --set ernie55_quant_forward=1 --set ernie55_dspark=1 --max-spec 7 --kv-cache-dtype bf16 \
-       --max-tok 2048 --max-ctx 200000
-   ```
+`--reuse <earlier>.rad` is an optional shortcut: weights that a container converted earlier from the
+same checkpoint already holds, with the same encoding and shape, are copied instead of converted
+again. The container we serve was built that way. Its trunk came from an earlier trunk-only
+conversion (`--recipe data/recipes/ernie55-preview.recipe --set ernie55_quant_forward=1 --kernels
+libref --max-tok 1024 --max-ctx 65536`), made before the drafter was supported. The single run above
+should write the same weights (`--reuse` copies only exact matches), but we have not yet run it and
+compared the result with the served container.
 
 `--max-tok` x `--max-ctx` must stay `<= 2^30` (the indexer score plane) and `--max-tok` must be at
-least 1792 (DSpark: 256 sequences x block 7). `data/recipes/ernie55-preview.recipe` also carries the
-drafter's four `dspark.*` rules. Without `--set ernie55_dspark=1` they match no weight, and
-`rad-convert` only warns about them. The base container we serve from was converted with the trunk
-rules alone, which write the same weights.
+least 1792 (DSpark: 256 sequences x block 7). To convert without the drafter, use
+`data/recipes/ernie55-preview.recipe` and leave out `--set ernie55_dspark=1`. That recipe also carries
+the drafter's four `dspark.*` rules; without the switch they match no weight, and `rad-convert` only
+warns about them.
 
 The `--set` keys the plugin reads (`arch/ernie55/ernie55.cpp`), in the order the graph is built up:
 

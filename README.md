@@ -45,8 +45,8 @@ What the plugin covers:
 It is served through radiance's OpenAI-compatible and Anthropic-compatible HTTP APIs like any other
 model. For status, layout, conversion, the serving configuration and known gaps, see
 [`docs/ERNIE55.md`](docs/ERNIE55.md). Model weights are not included. The served `.rad` is converted
-from Baidu's ERNIE-5.5-Flash-Preview checkpoint in two `rad-convert` passes, the trunk and then the
-DSpark drafter. The MXFP4 routed experts and the block-FP8 trunk are kept as the checkpoint ships them;
+from Baidu's ERNIE-5.5-Flash-Preview checkpoint, trunk and DSpark drafter, by one `rad-convert` run.
+The MXFP4 routed experts and the block-FP8 trunk are kept as the checkpoint ships them;
 see [Converting a checkpoint](docs/ERNIE55.md#converting-a-checkpoint).
 
 ### Latent cache partition (DCP)
